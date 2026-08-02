@@ -21,6 +21,6 @@ func newRootCmd() *cobra.Command {
 	root.SetVersionTemplate("go-voice {{.Version}}\n")
 	root.CompletionOptions.DisableDefaultCmd = false
 
-	root.AddCommand(newConfigCmd(), newSetURLCmd(), newSetCmd())
+	root.AddCommand(newConfigCmd(), newSetURLCmd(), newSetCmd(), newSTTCmd())
 	return root
 }

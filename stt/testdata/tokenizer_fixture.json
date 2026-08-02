@@ -1,0 +1,114 @@
+[
+  {
+    "text": "Halo, apa kabar dunia?",
+    "ids": [
+      39,
+      10334,
+      11,
+      15951,
+      27835,
+      289,
+      10234,
+      654,
+      30
+    ],
+    "decoded": "Halo, apa kabar dunia?"
+  },
+  {
+    "text": "Saya sedang menguji tokenizer BPE untuk bahasa Indonesia.",
+    "ids": [
+      50,
+      4427,
+      9643,
+      656,
+      15330,
+      84,
+      4013,
+      220,
+      83,
+      8406,
+      6545,
+      363,
+      5208,
+      12711,
+      12913,
+      9994,
+      16879,
+      13
+    ],
+    "decoded": "Saya sedang menguji tokenizer BPE untuk bahasa Indonesia."
+  },
+  {
+    "text": "Angka 123 dan simbol @#$% harus ditangani dengan benar.",
+    "ids": [
+      23156,
+      2330,
+      34466,
+      3277,
+      1034,
+      17460,
+      10428,
+      2,
+      3,
+      4,
+      28219,
+      6176,
+      656,
+      3782,
+      13877,
+      3271,
+      289,
+      13
+    ],
+    "decoded": "Angka 123 dan simbol @#$% harus ditangani dengan benar."
+  },
+  {
+    "text": "   spasi   ganda   dan\ttab",
+    "ids": [
+      220,
+      220,
+      637,
+      8483,
+      220,
+      220,
+      290,
+      5575,
+      220,
+      220,
+      3277,
+      197,
+      83,
+      455
+    ],
+    "decoded": "   spasi   ganda   dan\ttab"
+  },
+  {
+    "text": "Kata majemuk: rumah sakit, kereta api, tanggung jawab.",
+    "ids": [
+      42,
+      3274,
+      13673,
+      443,
+      2034,
+      25,
+      44988,
+      23366,
+      270,
+      11,
+      19377,
+      7664,
+      1882,
+      72,
+      11,
+      220,
+      83,
+      656,
+      70,
+      1063,
+      18162,
+      455,
+      13
+    ],
+    "decoded": "Kata majemuk: rumah sakit, kereta api, tanggung jawab."
+  }
+]

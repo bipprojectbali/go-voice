@@ -17,7 +17,8 @@ var WhisperModelFiles = []string{
 }
 
 // WhisperTokenizerFiles: marker file wajib utk tokenizer BPE (dari base model,
-// repo terpisah dari model ONNX).
+// repo terpisah dari model ONNX). preprocessor_config.json WAJIB ada di sini
+// (bukan cuma tokenizer) krn stt/mel.go butuh mel_filters dari situ.
 var WhisperTokenizerFiles = []string{
 	"vocab.json",
 	"merges.txt",
@@ -25,6 +26,7 @@ var WhisperTokenizerFiles = []string{
 	"special_tokens_map.json",
 	"tokenizer_config.json",
 	"normalizer.json",
+	"preprocessor_config.json",
 }
 
 const (

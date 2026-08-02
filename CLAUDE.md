@@ -16,13 +16,91 @@ AEC) di-**copy**, bukan di-share sebagai library. Ini keputusan sadar user:
 "go-voice berdiri sendiri total, tts-go tetap bersih untuk project lain."
 Jangan usulkan mengubah ini jadi go.mod replace/import lintas-repo.
 
-## Status saat ini (per commit `b7a5477`, branch `feature/m0-skeleton`)
+## Status saat ini (branch `feature/m0-skeleton`, setelah sesi verifikasi
+mic+speaker sungguhan pasca-M4)
 
-**Semua 5 milestone (M0-M4) sudah selesai secara kode**, ~150 test lulus,
-`go vet`/`gofmt` bersih. **Belum di-merge ke `main`, belum di-push.** Baca
-riwayat commit (`git log --oneline`) untuk kronologi lengkap — tiap commit
-message berisi detail teknis & bug yang ditemukan/diperbaiki di tahap itu,
-jangan diringkas ulang tanpa membaca aslinya dulu.
+**Semua 5 milestone (M0-M4) selesai secara kode.** Talk-mode SUDAH diuji
+percakapan nyata via mic+speaker sungguhan (bukan cuma "load model, tidak
+crash" spt sebelumnya) — 5 bug nyata ditemukan & diperbaiki lewat uji coba
+berulang, bukan lewat baca kode saja. **Belum di-merge ke `main`, belum
+di-push.** Baca riwayat commit (`git log --oneline`) utk kronologi lengkap.
+
+### Bug nyata ditemukan & diperbaiki lewat uji coba mic+speaker sungguhan
+
+Kelima bug ini SEMUA baru ketahuan setelah percakapan nyata dicoba — tidak
+satu pun kelihatan dari baca kode atau test unit sebelumnya. Pola yang
+berulang: uji nyata itu wajib, bukan opsional, sebelum klaim "selesai".
+
+1. **Heap corruption/crash acak** (`malloc: Incorrect checksum for freed
+   object`, `objc autorelease pool corrupted`, `SIGABRT` di ONNX Runtime) —
+   akar: `onHop` (callback audio REAL-TIME CoreAudio, kontrak "jangan
+   alokasi/blocking di situ") memanggil `AEC.Process`+`VAD.Process`+
+   `BargeIn.Feed` LANGSUNG (2-4 panggilan cgo ke ONNX + alokasi heap per
+   8ms). Fix: `talkmode/session.go` — `onHop` sekarang HANYA copy hop
+   mic/far ke channel `hopEvents` (buffer 8, drop-oldest+log kalau penuh);
+   `hopWorker` goroutine terpisah (dikunci `runtime.LockOSThread()`)
+   mengerjakan AEC→VAD→BargeIn dari channel itu.
+2. **VAD nyaris tidak pernah trigger** (`prob≈0.001` bahkan pd ucapan
+   jelas) — akar: model Silero VAD **v5** (dikonfirmasi via hash file =
+   identik release resmi terbaru) butuh "context" 64-sample dari EKOR
+   chunk sebelumnya digabung DI DEPAN tiap chunk 512-sample baru (total
+   input 576 sample) — beda dari v4. Implementasi lama kirim 512 sample
+   polos. Fix: `vad/silero.go` — field `context []float32` per `Detector`,
+   di-update dari ekor input gabungan tiap panggilan (port persis dari
+   `OnnxWrapper.__call__` resmi `snakers4/silero-vad`), di-reset di
+   `Reset()`. Fixture test lama (`np.random.seed(42)` noise, TANPA
+   context) diganti ucapan TTS asli — fixture lama "exact-match" itu valid
+   scr matematis tapi memvalidasi calling convention yg SALAH (bug yg sama
+   ada di kedua sisi Go & fixture generator-nya).
+3. **Audio balasan "seperti suara monster" (lambat, pitch turun)** — akar:
+   `talkmode/turn.go`'s `RunTurn` mengirim PCM hasil `TTS.Synthesize`
+   (native 44100Hz, lihat `tts.json` `ae.sample_rate`) LANGSUNG ke
+   `Speaker.Feed` tanpa resample, padahal device audio duplex berjalan di
+   `aec.SampleRate` (16000). Fix: resample eksplisit di `RunTurn` sebelum
+   `Speaker.Feed`.
+4. **Audio balasan "muffled/underwater"** — akar: resample di atas
+   (`wav.ResampleLinear`) memakai interpolasi linear murni, TANPA
+   anti-aliasing filter — untuk DOWNSAMPLE (44.1k→16k) itu menghasilkan
+   distorsi "muffled" (dikonfirmasi lewat riset: kernel interpolasi linear
+   berperilaku sbg low-pass filter kasar, roll-off lambat, attenuasi
+   stopband lemah — istilah DSP utk gejala persis yg dilaporkan). Fix:
+   `wav.ResampleHQ` (baru, `wav/resample.go`) — low-pass FIR windowed-sinc
+   (Hamming window, 63 tap) SEBELUM decimation, dipakai KHUSUS utk audio
+   yg akan didengar manusia (playback TTS). `wav.ResampleLinear` TETAP
+   dipakai apa adanya di jalur STT/AEC (feature extraction, sudah
+   tervalidasi exact-match numerik Python, JANGAN diganti tanpa verifikasi
+   ulang).
+5. **CPU >200% idle, laptop panas** — akar: default ONNX Runtime
+   men-spin-wait (busy-loop) thread pool tiap session SEBELUM idle, demi
+   latensi wake-up lebih rendah — dgn 11 session ONNX aktif (AEC 2+VAD
+   1+BargeIn 2+STT 2+TTS 4), totalnya menyita 2+ core penuh bahkan diam.
+   Fix: `SetIntraOpNumThreads` (1 utk AEC/VAD, 2 utk STT/TTS — bukan
+   default seukuran seluruh core CPU fisik) + `AddSessionConfigEntry
+   ("session.intra_op.allow_spinning", "0")` di SEMUA 4 titik pembuatan
+   session (`aec/dtlnaec.go`, `vad/silero.go`, `stt/engine.go`,
+   `tts/synth.go`). **PENTING**: `SetIntraOpNumThreads(N)` di sini
+   memberi N thread PER session, BUKAN dibagi — dgn 2 session per Engine
+   (STT: encoder+decoder; TTS: 4 model), thread NYATA = N×(jml session).
+   `stt/engine.go` SEMPAT dinaikkan ke 4 (speedup nyata di microbenchmark
+   headless, 9.8s→5.5s) TAPI diturunkan lagi ke 2 setelah uji nyata
+   mic+speaker menunjukkan itu MERUSAK kualitas audio (thread
+   oversubscription thd hopWorker) — microbenchmark komponen tunggal
+   TIDAK menangkap efek kontensi lintas-komponen, HARUS diuji end-to-end.
+
+### Bug LEVEL-SISTEM yang bukan bug kode (dicatat supaya tidak ditambal lagi)
+
+- **`HALS_OverloadMessage: exceeding io cycle budget`** (log sistem macOS,
+  bukan log go-voice) — CoreAudio real-time callback melewati budget
+  waktunya, terdengar sbg audio "putus-putus/rusak" SESEKALI. Dikonfirmasi
+  via riset: bug level-OS yg dikenal luas di chip M-series (dilaporkan
+  sampai macOS Sonoma 14.3 belum ada fix resmi Apple), dipicu **RAM usage
+  sistem tinggi** — BUKAN spesifik go-voice. Diverifikasi langsung di
+  mesin dev (MacBook Air M1 8GB RAM, fanless): dgn `free memory` cuma
+  ~66MB (Brave+lain-lain jalan bersamaan), audio sesekali rusak; setelah
+  tutup aplikasi lain (RAM lega), 6+ giliran berturut-turut jernih tanpa
+  keluhan. **Mitigasi**: tutup aplikasi berat lain sebelum `go-voice talk`
+  di mesin RAM kecil — BUKAN sesuatu yg bisa diperbaiki dari sisi kode
+  aplikasi.
 
 ### Yang SUDAH diverifikasi (bukti konkret, bukan asumsi)
 
@@ -33,25 +111,32 @@ jangan diringkas ulang tanpa membaca aslinya dulu.
   tokenizer BPE custom **exact-match Python** (5 fixture kalimat, termasuk
   spasi-ganda/tab/simbol/kata-majemuk), transkrip 3 sample TTS **persis
   sesuai teks asli** (voice M1/F2/F3, 1.5-6.5 detik).
-- **VAD** (`vad/`): `Detector.Process` **exact-match Python (diff 0.000000)**,
-  state RNN dibawa antar-chunk terverifikasi benar.
-- **Talk-mode** (`talkmode/`): `go-voice talk` dijalankan dgn SEMUA model
-  asli (DTLN+Whisper+TTS+VAD) — load semua model sukses, `Session.Start()`
-  berjalan bersih 12 detik tanpa error, berhenti rapi via SIGTERM.
+- **VAD** (`vad/`): `Detector.Process` **exact-match Python (diff 0.000000,
+  fixture pakai audio TTS asli + context buffer benar, lihat bug #2 di
+  atas)**, state RNN+context dibawa antar-chunk terverifikasi benar.
+- **Talk-mode** (`talkmode/`): `go-voice talk` diuji percakapan nyata
+  mic+speaker berulang kali (bukan lagi cuma "load model, 12 detik tanpa
+  crash") — puluhan giliran STT→TTS→playback, barge-in trigger nyata,
+  transkrip akurat, audio jernih (SETELAH kelima bug di atas diperbaiki
+  DAN dgn RAM sistem cukup lega, lihat catatan bug level-sistem).
 
 ### Yang BELUM diverifikasi (JANGAN klaim selesai tanpa mengecek ulang)
 
-1. **Kualitas percakapan nyata via mic+speaker sungguhan** — talk-mode baru
-   diverifikasi "tidak crash, model termuat semua", BUKAN diverifikasi
-   kualitas subjektif (transkrip akurat di kondisi nyata? balasan TTS
-   jernih? barge-in benar-benar responsif saat dites manusia beneran?).
-   Ini prioritas #1 kalau lanjut sesi baru.
+1. **Kualitas percakapan PANJANG (menit, bukan sekadar beberapa giliran)**
+   — sesi verifikasi terakhir menguji puluhan giliran pendek berturut,
+   BUKAN sesi panjang berkelanjutan. Delay antar giliran tetap signifikan
+   (STT ~9.8 detik utk 2 detik audio, TANPA KV-cache — lihat pola #6 di
+   "Pola arsitektur penting" & bug #5 di atas soal `SetIntraOpNumThreads`)
+   — kalau user bicara cepat berturut-turut, ucapan bisa terbuang
+   (`speechEvents penuh`) krn orchestration-loop masih memproses giliran
+   sebelumnya. Belum ada UX utk memberi sinyal "sedang diproses" ke user.
 2. **LLM hook belum ada implementasi default** — `llmhook.Hook` cuma
    interface, `Turn.LLM` di-set `nil` di `cmd_talk.go` (mode echo:
    transkrip diucapkan ulang). Command `talk` BELUM punya flag
-   `--llm-endpoint` yang berfungsi — user sudah punya infrastruktur proxy
-   sendiri (qwen-proxy/claude-proxy) di project lain (`wibu-agent`), belum
-   disambungkan ke sini.
+   `--llm-endpoint` yang berfungsi — user SUDAH menambahkan 4 env var ke
+   `.env` root repo (`CLAUDE_PROXY_URL`, `CLAUDE_PROXY_API_KEY`,
+   `QWEN_PROXY_URL`, `QWEN_PROXY_API_KEY`) tapi implementasi Hook yg
+   membacanya BELUM ditulis.
 3. **Model DTLN tanpa hosting publik permanen** — hasil konversi manual
    (TFLite→ONNX via `tf2onnx`), settings.json punya `dtlnUrlBase` KOSONG by
    design (lihat `resolve/dtln.go`) — user wajib `set-url --dtln <url>`
@@ -128,6 +213,36 @@ go-voice/
    `regex` module (yang support lookahead). Jangan ganti ke `regexp` biasa
    berharap hasilnya sama.
 
+8. **`onHop` HANYA copy ke channel, TIDAK PERNAH panggil AEC/VAD/BargeIn
+   langsung** (`talkmode/session.go`) — `onHop` dipanggil di thread
+   real-time CoreAudio (kontrak semua API audio: dilarang alokasi/blocking/
+   cgo panjang di situ). Kerja berat ada di `processHop`, dijalankan
+   `hopWorker` goroutine terpisah (dikunci `runtime.LockOSThread()`) yg
+   menerima hop dari channel `hopEvents`. Ini BUKAN sekadar gaya kode —
+   melanggarnya menyebabkan heap corruption intermiten nyata (lihat bug #1
+   di bagian Status). Kalau butuh ubah `processHop`, JANGAN pindahkan
+   kerjanya balik ke `onHop` demi "simpel".
+
+9. **Semua `ort.NewDynamicAdvancedSession` WAJIB `SessionOptions` eksplisit**
+   (`SetIntraOpNumThreads` + `AddSessionConfigEntry allow_spinning=0`) — jangan
+   pernah `nil` lagi. Default ONNX Runtime = thread pool seukuran SELURUH
+   core CPU per session, DAN tiap session dapat thread pool TERPISAH
+   (bukan dibagi) meski `SessionOptions` yg sama di-pass ke beberapa
+   session. Dgn 11 session ONNX aktif bersamaan di talk-mode, ini
+   menyebabkan CPU >200% idle (spin-wait) DAN thread oversubscription yg
+   merusak kualitas audio (lihat bug #5). Nilai yg sudah di-tuning by
+   uji nyata (JANGAN naikkan tanpa uji ulang end-to-end mic+speaker, bukan
+   cuma microbenchmark headless): AEC=1, VAD=1, STT=2, TTS=2.
+
+10. **`wav.ResampleHQ` (BUKAN `ResampleLinear`) untuk audio yg akan
+    DIDENGAR manusia** — `ResampleLinear` (interpolasi linear murni, tanpa
+    anti-aliasing filter) menghasilkan distorsi "muffled/underwater" yg
+    terdengar jelas saat DOWNSAMPLE (lihat bug #4). `ResampleHQ` (low-pass
+    FIR windowed-sinc sebelum decimation) dipakai di `talkmode/turn.go`
+    utk PCM TTS sebelum `Speaker.Feed`. `ResampleLinear` TETAP dipakai apa
+    adanya di jalur STT/AEC (feature extraction, exact-match numerik
+    Python, BUKAN playback — telinga manusia tidak mendengarnya langsung).
+
 ## Verifikasi sebelum klaim "selesai"
 
 Pola project ini (dan `tts-go`): jangan asumsikan angka/nama tensor/format
@@ -160,10 +275,17 @@ default URL resmi (resolve otomatis via `go-voice talk`/`stt`).
 
 ## Langkah logis berikutnya (kalau lanjut dari sini)
 
-1. Uji kualitas percakapan nyata via mic+speaker (item belum-terverifikasi
-   #1 di atas) — ini yang paling substansial untuk divalidasi.
-2. Implementasi default LLM hook (HTTP client ke qwen-proxy/claude-proxy)
-   + flag `--llm-endpoint` di `cmd_talk.go`.
-3. Setelah kualitas nyata terverifikasi baik: pertimbangkan merge
-   `feature/m0-skeleton` ke `main` (branch wajib untuk fitur baru, tunggu
-   konfirmasi eksplisit user sebelum merge — sesuai aturan global).
+1. Implementasi default LLM hook (HTTP client ke qwen-proxy/claude-proxy —
+   4 env var sudah ada di `.env` root repo, tinggal ditulis `llmhook.Hook`
+   yg membacanya) + flag `--llm-endpoint` di `cmd_talk.go`. Ini yang paling
+   substansial sekarang — kualitas percakapan dasar (STT/VAD/AEC/TTS/
+   playback) sudah diverifikasi nyata (lihat bug #1-5 di atas), talk-mode
+   masih mode echo (ucapkan ulang transkrip, TANPA LLM sungguhan).
+2. Kalau mau kurangi delay STT lebih jauh (~9.8 detik/giliran pendek
+   terasa lama utk percakapan natural): akar sebenarnya decoder Whisper
+   TANPA KV-cache (`stt/decode.go`, `O(n²)`) — re-export model model dgn
+   KV-cache adalah fix akar (bukan cuma naikkan `SetIntraOpNumThreads`
+   lebih jauh, sudah terbukti merusak kualitas audio, lihat bug #5).
+3. Setelah LLM hook selesai & diuji: pertimbangkan merge `feature/m0-skeleton`
+   ke `main` (branch wajib untuk fitur baru, tunggu konfirmasi eksplisit
+   user sebelum merge — sesuai aturan global).

@@ -46,15 +46,50 @@ type AEC struct {
 // ort.InitializeEnvironment() (pemanggil bertanggung jawab atas lifecycle
 // environment ONNX Runtime, sama seperti tts-go's runGenerate).
 func New(onnxDir string) (*AEC, error) {
+	// IntraOpNumThreads=1: TANPA ini, default ONNX Runtime membuat thread
+	// pool SEUKURAN SELURUH CORE CPU FISIK per session (dikonfirmasi lewat
+	// riset -- lihat onnxruntime.ai/docs/performance/tune-performance/
+	// threading.html). Project ini punya 11 session ONNX aktif bersamaan
+	// (AEC 2 + VAD 1 + BargeIn 2 + STT 2 + TTS 4), semuanya tanpa opsi ini
+	// sebelumnya -- thread oversubscription parah, terbukti lewat gejala
+	// nyata: hopWorker (talkmode/session.go) yg secara mikrobenchmark
+	// terisolasi cuma ~1ms/hop, tapi di jalan nyata (STT+TTS aktif
+	// bersamaan) hopEvents channel TERUS penuh, bukan cuma warm-up
+	// transient. AEC dipanggil tiap 8ms (real-time) -- 1 thread cukup
+	// (model kecil, ~1ms), dan MENGHINDARI monopoli core jauh lebih
+	// penting drpd paralelisme internal.
+	opts, err := ort.NewSessionOptions()
+	if err != nil {
+		return nil, fmt.Errorf("NewSessionOptions: %w", err)
+	}
+	defer opts.Destroy()
+	if err := opts.SetIntraOpNumThreads(1); err != nil {
+		return nil, fmt.Errorf("SetIntraOpNumThreads: %w", err)
+	}
+	// allow_spinning=0: default ONNX Runtime men-spin-wait thread pool
+	// (busy-loop, BUKAN tidur/blocking) sebelum idle demi latensi wake-up
+	// lebih rendah -- TAPI itu artinya CPU tetap tersita signifikan bahkan
+	// saat TIDAK ada inferensi berjalan sama sekali. Dgn 11 session ONNX
+	// project ini, totalnya jadi >200% CPU idle (bug nyata yg ditemukan lgs
+	// lewat uji coba: proses go-voice makan 2+ core penuh bahkan diam,
+	// laptop panas). Kasus identik pernah dilaporkan resmi -- lihat
+	// github.com/commaai/openpilot/issues/22736 ("100% CPU on onnxruntime
+	// threads caused by spin-waits"). AEC dipanggil tiap 8ms real-time --
+	// trade-off latensi wake-up sedikit lebih tinggi (microsecond-level)
+	// utk CPU idle jauh lebih rendah sangat sepadan di sini.
+	if err := opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0"); err != nil {
+		return nil, fmt.Errorf("AddSessionConfigEntry allow_spinning: %w", err)
+	}
+
 	sess1, err := ort.NewDynamicAdvancedSession(onnxDir+"/dtln_aec_256_1.onnx",
 		[]string{"input_3", "input_5", "input_4"},
-		[]string{"Identity", "Identity_1"}, nil)
+		[]string{"Identity", "Identity_1"}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("load stage1: %w", err)
 	}
 	sess2, err := ort.NewDynamicAdvancedSession(onnxDir+"/dtln_aec_256_2.onnx",
 		[]string{"input_6", "input_8", "input_7"},
-		[]string{"Identity", "Identity_1"}, nil)
+		[]string{"Identity", "Identity_1"}, opts)
 	if err != nil {
 		sess1.Destroy()
 		return nil, fmt.Errorf("load stage2: %w", err)

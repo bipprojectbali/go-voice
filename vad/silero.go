@@ -25,23 +25,57 @@ const ChunkSize = 512
 const stateDim0, stateDim1, stateDim2 = 2, 1, 128
 const stateLen = stateDim0 * stateDim1 * stateDim2
 
-// Detector membungkus satu sesi ONNX Silero VAD + state RNN yg dibawa
-// antar-chunk. TIDAK goroutine-safe (state internal dimutasi tiap
-// panggilan Process) — sama semantik dgn aec.AEC.
+// contextSize: jumlah sample "context" dari EKOR chunk sebelumnya yg WAJIB
+// digabung DI DEPAN tiap chunk baru sebelum dikirim ke model -- arsitektur
+// Silero VAD v5 (BEDA dari v4 yg tidak butuh ini). Tanpa ini model
+// memberi prob nyaris nol utk SEMUA audio (bug nyata yg pernah terjadi --
+// diverifikasi lewat isolasi total: prob naik dari 0.001 ke 0.99 pada
+// rekaman yg SAMA persis setelah context ditambahkan). Nilai 64 dikonfirmasi
+// dari kode resmi (OnnxWrapper.__call__ di
+// github.com/snakers4/silero-vad/blob/master/src/silero_vad/utils_vad.py):
+// context_size = 64 untuk sr=16000 (32 untuk sr=8000, TIDAK dipakai project
+// ini krn SampleRate selalu 16000).
+const contextSize = 64
+
+// Detector membungkus satu sesi ONNX Silero VAD + state RNN + context
+// buffer, keduanya dibawa antar-chunk. TIDAK goroutine-safe (state internal
+// dimutasi tiap panggilan Process) -- sama semantik dgn aec.AEC.
 type Detector struct {
-	sess  *ort.DynamicAdvancedSession
-	state []float32 // [2,1,128] flat, dibawa antar-chunk
+	sess    *ort.DynamicAdvancedSession
+	state   []float32 // [2,1,128] flat, dibawa antar-chunk
+	context []float32 // [contextSize] flat, ekor input gabungan panggilan sebelumnya
 }
 
 // New memuat silero_vad.onnx dari path.
 func New(path string) (*Detector, error) {
+	// IntraOpNumThreads=1: model kecil (~2MB), dipanggil tiap 32ms (ChunkSize)
+	// atau lebih sering (BargeInDetector, dua instance mic+far) -- TANPA ini
+	// tiap Detector membuat thread pool seukuran seluruh core CPU fisik,
+	// menyebabkan thread oversubscription parah saat banyak session ONNX
+	// aktif bersamaan (project ini total 11 session: aec/dtlnaec.go
+	// punya komentar lebih lengkap soal riset & gejala nyata yg ditemukan).
+	opts, err := ort.NewSessionOptions()
+	if err != nil {
+		return nil, fmt.Errorf("NewSessionOptions: %w", err)
+	}
+	defer opts.Destroy()
+	if err := opts.SetIntraOpNumThreads(1); err != nil {
+		return nil, fmt.Errorf("SetIntraOpNumThreads: %w", err)
+	}
+	// allow_spinning=0: TANPA ini thread pool busy-loop menyita CPU signifikan
+	// bahkan saat idle (bug nyata: proses go-voice >200% CPU diam, laptop
+	// panas) -- lihat komentar lebih lengkap di aec/dtlnaec.go.
+	if err := opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0"); err != nil {
+		return nil, fmt.Errorf("AddSessionConfigEntry allow_spinning: %w", err)
+	}
+
 	sess, err := ort.NewDynamicAdvancedSession(path,
 		[]string{"input", "state", "sr"},
-		[]string{"output", "stateN"}, nil)
+		[]string{"output", "stateN"}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("load silero_vad.onnx: %w", err)
 	}
-	return &Detector{sess: sess, state: make([]float32, stateLen)}, nil
+	return &Detector{sess: sess, state: make([]float32, stateLen), context: make([]float32, contextSize)}, nil
 }
 
 // Destroy melepas sesi ONNX.
@@ -49,23 +83,39 @@ func (d *Detector) Destroy() {
 	d.sess.Destroy()
 }
 
-// Reset mengembalikan state RNN ke nol — panggil di awal sesi/giliran baru
-// supaya state dari giliran sebelumnya tidak bocor (analog aec.AEC.Reset()).
+// Reset mengembalikan state RNN & context buffer ke nol -- panggil di awal
+// sesi/giliran baru supaya state dari giliran sebelumnya tidak bocor
+// (analog aec.AEC.Reset()). Context HARUS ikut di-reset (sama seperti
+// reset_states() resmi Python men-nolkan self._context juga), krn context
+// basi dari giliran lama akan mencemari 64 sample pertama giliran baru.
 func (d *Detector) Reset() {
 	for i := range d.state {
 		d.state[i] = 0
+	}
+	for i := range d.context {
+		d.context[i] = 0
 	}
 }
 
 // Process menghitung probabilitas ucapan manusia utk satu chunk (WAJIB
 // persis ChunkSize=512 sample, float32 [-1,1], 16kHz). Mengembalikan
-// probabilitas [0,1] — makin tinggi makin mirip ucapan manusia.
+// probabilitas [0,1] -- makin tinggi makin mirip ucapan manusia.
+//
+// Input yg dikirim ke model BUKAN chunk mentah, tapi context (64 sample
+// ekor chunk sebelumnya) + chunk (512 sample) digabung jadi 576 sample --
+// lihat komentar contextSize. context di-update dari 64 sample TERAKHIR
+// input gabungan ini setelah tiap panggilan (port persis dari
+// OnnxWrapper.__call__ resmi: `self._context = x[..., -context_size:]`).
 func (d *Detector) Process(chunk []float32) (prob float32, err error) {
 	if len(chunk) != ChunkSize {
 		return 0, fmt.Errorf("vad: chunk harus persis %d sample, dapat %d", ChunkSize, len(chunk))
 	}
 
-	inputTensor, err := ort.NewTensor(ort.NewShape(1, int64(ChunkSize)), append([]float32(nil), chunk...))
+	input := make([]float32, contextSize+ChunkSize)
+	copy(input, d.context)
+	copy(input[contextSize:], chunk)
+
+	inputTensor, err := ort.NewTensor(ort.NewShape(1, int64(len(input))), input)
 	if err != nil {
 		return 0, err
 	}
@@ -77,10 +127,6 @@ func (d *Detector) Process(chunk []float32) (prob float32, err error) {
 	}
 	defer stateTensor.Destroy()
 
-	// sr sbg tensor shape [1] (bukan scalar murni "()") — onnxruntime_go
-	// menolak shape kosong (Shape.Validate: ZeroShapeLengthError), dan
-	// diverifikasi langsung bhw model menerima shape [1] dgn baik (sama
-	// hasilnya dgn scalar di Python onnxruntime).
 	srTensor, err := ort.NewTensor(ort.NewShape(1), []int64{SampleRate})
 	if err != nil {
 		return 0, err
@@ -97,5 +143,6 @@ func (d *Detector) Process(chunk []float32) (prob float32, err error) {
 	defer stateT.Destroy()
 
 	copy(d.state, stateT.GetData())
+	copy(d.context, input[len(input)-contextSize:])
 	return probT.GetData()[0], nil
 }

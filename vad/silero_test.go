@@ -31,10 +31,18 @@ func TestMain(m *testing.M) {
 }
 
 // sileroFixture: hasil forward-pass Python (onnxruntime langsung thd
-// silero_vad.onnx, state RNN dibawa antar-chunk berurutan) — ground truth
-// utk verifikasi Detector.Process Go menghasilkan probabilitas yg SAMA.
-// Butuh model asli (env-gated via -short atau ketiadaan file model),
-// lihat TestDetectorMatchesPython.
+// silero_vad.onnx, DENGAN context buffer 64-sample WAJIB v5 -- lihat
+// contextSize di silero.go -- state RNN & context dibawa antar-chunk
+// berurutan) -- ground truth utk verifikasi Detector.Process Go menghasilkan
+// probabilitas yg SAMA. Butuh model asli (env-gated via -short atau
+// ketiadaan file model), lihat TestDetectorMatchesPython.
+//
+// Sumber audio: 8 chunk pertama cmd/aec-smoke/sample-tts.wav (ucapan TTS
+// asli, resample 44100->16000 linear) -- BUKAN noise acak sintetis spt
+// fixture versi lama (np.random.seed(42), yg kebetulan tetap "exact-match"
+// meski dibuat TANPA context buffer krn bug yg sama ada di kedua sisi --
+// pelajaran: fixture speech-detection harus pakai audio ucapan sungguhan,
+// bukan cuma noise, supaya regresi context buffer ketahuan).
 type sileroFixture struct {
 	Chunks       [][]float32 `json:"chunks"`
 	Probs        []float32   `json:"probs"`
@@ -68,6 +76,7 @@ func TestDetectorMatchesPython(t *testing.T) {
 	}
 	defer det.Destroy()
 
+	var lastProb float32
 	for i, chunk := range fx.Chunks {
 		prob, err := det.Process(chunk)
 		if err != nil {
@@ -78,6 +87,21 @@ func TestDetectorMatchesPython(t *testing.T) {
 		if diff > 1e-4 {
 			t.Errorf("chunk %d: prob=%.6f, want %.6f (diff=%.6f)", i, prob, want, diff)
 		}
+		lastProb = prob
+	}
+
+	// Regression guard utk bug context-buffer (lihat contextSize di
+	// silero.go): fixture ini sengaja berisi ucapan TTS sungguhan yg makin
+	// jelas terdengar di chunk terakhir -- kalau context buffer hilang lagi
+	// di masa depan, prob akan macet di ~0.001 utk SEMUA chunk (persis bug
+	// nyata yg pernah terjadi, ditemukan lewat uji coba mic+speaker
+	// sungguhan) dan assertion exact-match di atas SAJA tidak akan
+	// menangkapnya kalau fixture ikut diregenerasi dgn bug yg sama. Assertion
+	// eksplisit ini independen dari fixture: pastikan model BISA memberi
+	// prob tinggi sama sekali pada ucapan jelas.
+	const wantHighProb = 0.5
+	if lastProb < wantHighProb {
+		t.Errorf("chunk terakhir (ucapan TTS jelas) prob=%.4f, want >= %.2f -- kemungkinan context buffer (contextSize di silero.go) hilang/salah", lastProb, wantHighProb)
 	}
 }
 

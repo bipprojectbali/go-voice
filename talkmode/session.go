@@ -3,6 +3,7 @@ package talkmode
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 
@@ -30,15 +31,20 @@ const (
 	DefaultMuteTail = 400 * time.Millisecond
 )
 
-// Session mengorkestrasi satu sesi percakapan full-duplex: satu goroutine
-// audio I/O (via audioio.DuplexStream, dipanggil dari callback real-time)
-// yg mem-feed AEC+VAD+BargeIn, dan satu goroutine orchestration yg menjalankan
-// RunTurn saat VAD mendeteksi user selesai bicara. Idiom Go (channel event)
-// menggantikan 3 "task" asyncio talk.py (mic-loop/speaker-loop/orchestration-
-// loop) — di sini speaker-loop MELEBUR ke dalam callback audioio (Speaker.Pull
-// dipanggil langsung sbg pullPCM), jadi cukup 2 goroutine eksplisit: audio
-// callback (bukan goroutine kita, tapi thread real-time miliknya
-// sendiri) + orchestration-loop.
+// Session mengorkestrasi satu sesi percakapan full-duplex: thread real-time
+// audio (via audioio.DuplexStream, callback onHop) HANYA menyalin hop
+// mic/far ke channel hopEvents; hopWorker goroutine (terkunci OS thread)
+// mem-feed AEC+VAD+BargeIn dari channel itu; orchestration-loop goroutine
+// menjalankan RunTurn saat VAD mendeteksi user selesai bicara. Idiom Go
+// (channel event) menggantikan 3 "task" asyncio talk.py
+// (mic-loop/speaker-loop/orchestration-loop) — speaker-loop MELEBUR ke dalam
+// callback audioio (Speaker.Pull dipanggil langsung sbg pullPCM). TIGA
+// goroutine eksplisit: hopWorker + orchestration-loop (audio callback sendiri
+// bukan goroutine kita, tapi thread real-time miliknya sendiri) — pemisahan
+// hopWorker dari thread real-time WAJIB, lihat komentar onHop & NASEHAT.md:
+// menjalankan AEC/VAD/BargeIn (panggilan cgo ke ONNX + alokasi heap)
+// LANGSUNG di thread callback CoreAudio menyebabkan heap corruption
+// intermiten (crash nyata, ditemukan lewat uji coba mic+speaker sungguhan).
 type Session struct {
 	cfg     SessionConfig
 	stream  *audioio.DuplexStream
@@ -59,8 +65,28 @@ type Session struct {
 	// buffering internal sendiri) mewajibkan persis ChunkSize per panggilan.
 	vadPending []float32
 
+	// hopEvents: hop mic/far MENTAH (belum di-AEC) dari thread real-time
+	// CoreAudio -> hopWorker goroutine. WAJIB ada — lihat komentar onHop:
+	// thread callback audio TIDAK BOLEH mengerjakan AEC/VAD/BargeIn (2-4
+	// panggilan cgo ke ONNX + alokasi heap per hop) secara langsung, itu
+	// penyebab heap corruption intermiten (NASEHAT.md, diverifikasi lewat
+	// isolasi: cmd/aec-smoke yg bebannya lebih ringan jauh lebih stabil).
+	// Buffer kecil menyerap jitter; penuh -> hop TERLAMA dibuang (drop
+	// oldest, bukan reject newest) supaya worker selalu mengejar audio
+	// TERBARU, bukan antrian basi yg makin lama makin telat.
+	hopEvents chan hopPair
+	hopDone   chan struct{} // ditutup saat hopWorker keluar (mirror pola `done`/orchestrationLoop)
+
 	cancel context.CancelFunc
 	done   chan struct{}
+}
+
+// hopPair: satu hop mic+far, SALINAN independen (bukan slice yg berbagi
+// backing array dgn buffer internal hopBuffer -- lihat catatan
+// audioio/hopbuffer.go: slice yg dikirim ke OnHop tidak boleh disimpan
+// melampaui durasi panggilan, jadi onHop WAJIB copy sebelum kirim ke channel).
+type hopPair struct {
+	mic, far []float32
 }
 
 // NewSession menyiapkan audio I/O duplex + wiring internal (BELUM Start).
@@ -79,7 +105,9 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 		cfg:          cfg,
 		speaker:      NewSpeaker(),
 		speechEvents: make(chan []float32, 4),
+		hopEvents:    make(chan hopPair, 8), // ~64ms @ hop 8ms — cukup menyerap jitter tanpa membiarkan antrian basi
 		done:         make(chan struct{}),
+		hopDone:      make(chan struct{}),
 	}
 
 	stream, err := audioio.NewDuplexStream(audioio.DuplexConfig{
@@ -94,8 +122,8 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	return s, nil
 }
 
-// Start memulai audio I/O + orchestration-loop. ctx dipakai utk cancellation
-// bersih (mis. Ctrl+C) — dibagikan ke llmhook.Hook lewat RunTurn.
+// Start memulai audio I/O + hopWorker + orchestration-loop. ctx dipakai utk
+// cancellation bersih (mis. Ctrl+C) — dibagikan ke llmhook.Hook lewat RunTurn.
 func (s *Session) Start(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -105,25 +133,80 @@ func (s *Session) Start(ctx context.Context) error {
 		return fmt.Errorf("stream.Start: %w", err)
 	}
 
+	go s.hopWorker(runCtx)
 	go s.orchestrationLoop(runCtx)
 	return nil
 }
 
-// Stop menghentikan audio I/O + orchestration-loop, membebaskan semua resource.
+// Stop menghentikan audio I/O + hopWorker + orchestration-loop, membebaskan
+// semua resource.
 func (s *Session) Stop() {
 	if s.cancel != nil {
 		s.cancel()
 	}
 	_ = s.stream.Stop()
 	s.stream.Close()
+	<-s.hopDone
 	<-s.done
 }
 
 // onHop: dipanggil dari audio callback REAL-TIME (audioio.DuplexStream) tiap
-// persis aec.BlockShift sample terkumpul. HARUS cepat (tidak boleh blocking
-// lama) — kerja berat (STT/LLM/TTS) dilempar ke orchestration-loop via
-// channel, bukan dikerjakan di sini.
+// persis aec.BlockShift sample terkumpul — LANGSUNG di thread real-time
+// CoreAudio milik OS, BUKAN goroutine Go biasa (lihat NASEHAT.md). Kontrak
+// audio API manapun (CoreAudio/WASAPI/ALSA): callback ini TIDAK BOLEH
+// alokasi berat/blocking/panggilan cgo panjang — jadi HANYA menyalin
+// mic/far (WAJIB, krn slice berbagi backing array dgn buffer internal
+// hopBuffer, lihat audioio/hopbuffer.go) lalu kirim ke hopEvents, TIDAK
+// memanggil AEC/VAD/BargeIn langsung (itu penyebab heap corruption
+// intermiten yg pernah terjadi — 2-4 panggilan cgo ONNX + alokasi heap per
+// 8ms di thread real-time). Kerja berat dikerjakan hopWorker.
 func (s *Session) onHop(mic, far []float32) {
+	pair := hopPair{
+		mic: append([]float32(nil), mic...),
+		far: append([]float32(nil), far...),
+	}
+	select {
+	case s.hopEvents <- pair:
+	default:
+		// hopWorker lebih lambat dari laju hop masuk — buang hop TERLAMA
+		// (bukan hop baru ini) supaya worker selalu mengejar audio TERBARU,
+		// bukan antrian yg makin lama makin telat. LOG, jangan diam-diam
+		// (kontrak project: drop harus kelihatan, lihat NASEHAT.md).
+		select {
+		case <-s.hopEvents:
+			s.cfg.OnLog("hopEvents penuh, hop terlama dibuang (hopWorker tertinggal)")
+		default:
+		}
+		select {
+		case s.hopEvents <- pair:
+		default:
+		}
+	}
+}
+
+// hopWorker: goroutine terpisah dari thread audio real-time, mengerjakan
+// AEC->VAD->BargeIn per hop yg diterima dari onHop via hopEvents. Dikunci ke
+// satu OS thread (runtime.LockOSThread) supaya Go scheduler TIDAK memindah
+// goroutine ini ke thread lain di tengah panggilan cgo panjang ke ONNX
+// Runtime (state cgo per-thread bisa korup kalau goroutine berpindah thread
+// saat cgo call sedang berjalan — lihat NASEHAT.md).
+func (s *Session) hopWorker(ctx context.Context) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(s.hopDone)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pair := <-s.hopEvents:
+			s.processHop(pair.mic, pair.far)
+		}
+	}
+}
+
+// processHop: kerja berat AEC->VAD->BargeIn utk satu hop — dipindah dari
+// onHop (lihat komentar hopWorker) TANPA mengubah logika/urutan aslinya.
+func (s *Session) processHop(mic, far []float32) {
 	cleaned, err := s.cfg.AEC.Process(mic, far)
 	if err != nil {
 		s.cfg.OnLog("aec.Process error: %v", err)
@@ -149,7 +232,7 @@ func (s *Session) onHop(mic, far []float32) {
 
 	// Idle/Listening: VAD deteksi speech start/stop pd sinyal pasca-AEC.
 	// vad.Detector.Process mewajibkan persis vad.ChunkSize(512) sample per
-	// panggilan, sedang onHop dipanggil tiap aec.BlockShift(128) sample —
+	// panggilan, sedang processHop dipanggil tiap aec.BlockShift(128) sample —
 	// akumulasi dulu ke vadPending sebelum panggil Process (lihat komentar
 	// field vadPending di atas).
 	s.vadPending = append(s.vadPending, cleaned...)
@@ -186,10 +269,11 @@ func (s *Session) onHop(mic, far []float32) {
 	}
 }
 
-// handleBargeIn: dipanggil dari onHop (audio callback) saat BargeIn.Feed
-// trigger. HARUS cepat — cuma Flush() antrian speaker + reset status, TIDAK
-// membatalkan LLMHook yg mungkin sedang in-flight di orchestration-loop
-// (lihat keterbatasan v1 di llmhook/hook.go & turn.go).
+// handleBargeIn: dipanggil dari processHop (hopWorker, BUKAN lagi thread
+// real-time sejak pemindahan kerja berat keluar dari onHop — lihat
+// NASEHAT.md) saat BargeIn.Feed trigger. Cuma Flush() antrian speaker +
+// reset status, TIDAK membatalkan LLMHook yg mungkin sedang in-flight di
+// orchestration-loop (lihat keterbatasan v1 di llmhook/hook.go & turn.go).
 func (s *Session) handleBargeIn() {
 	s.cfg.OnLog("barge-in terdeteksi — playback dibuang")
 	s.speaker.Flush()

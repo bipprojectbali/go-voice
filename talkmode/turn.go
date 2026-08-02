@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 
+	"go-voice/aec"
 	"go-voice/llmhook"
 	"go-voice/normalize"
 	"go-voice/stt"
 	"go-voice/tts"
+	"go-voice/wav"
 )
 
 // TurnDeps: dependency yang dibutuhkan satu giliran penuh (STT->LLM->TTS).
@@ -54,6 +56,27 @@ func RunTurn(ctx context.Context, deps TurnDeps, history []llmhook.ChatMessage, 
 	pcmReply, err = deps.TTS.Synthesize(norm.Text, deps.Voice, tts.DefaultSynthParams(deps.Lang, deps.Seed))
 	if err != nil {
 		return transcript, reply, nil, fmt.Errorf("TTS: %w", err)
+	}
+
+	// TTS Supertonic output NATIVE 44100Hz (lihat tts.json "ae.sample_rate"),
+	// tapi seluruh device audio duplex talk-mode berjalan di aec.SampleRate
+	// (16000, lihat session.go NewDuplexStream) -- TANPA resample di sini,
+	// PCM 44.1kHz diputar oleh device 16kHz seolah rate-nya sama: audio
+	// terdengar ~2.76x lebih lambat & pitch turun drastis ("suara monster",
+	// bug nyata yg ditemukan lewat uji coba mic+speaker sungguhan, bukan
+	// asumsi). Resample WAJIB di sini (bukan di Speaker/device.go) krn
+	// deps.TTS.SampleRate() adalah properti TTS engine, bukan pipeline
+	// audio umum.
+	//
+	// PAKAI ResampleHQ (BUKAN ResampleLinear) -- ini audio yg akan DIDENGAR
+	// manusia (playback speaker), beda dari ResampleLinear yg dipakai jalur
+	// STT/AEC (feature extraction, sudah tervalidasi exact-match numerik,
+	// jangan disentuh). Interpolasi linear murni saat downsample 44100->16000
+	// terbukti menghasilkan distorsi "muffled/underwater" (bug nyata kedua
+	// yg ditemukan setelah fix sample-rate pertama, lewat uji coba mic+
+	// speaker sungguhan) -- lihat komentar lengkap ResampleHQ di wav/resample.go.
+	if srcRate := deps.TTS.SampleRate(); srcRate != aec.SampleRate {
+		pcmReply = wav.ResampleHQ(pcmReply, srcRate, aec.SampleRate)
 	}
 	return transcript, reply, pcmReply, nil
 }

@@ -33,21 +33,44 @@ func NewEngine(onnxDir string) (*Engine, error) {
 	}
 	e := &Engine{cfg: cfg, indexer: indexer}
 
+	// IntraOpNumThreads=2: TANPA ini, default ONNX Runtime membuat thread
+	// pool seukuran SELURUH core CPU fisik PER session -- dgn 4 session di
+	// sini DAN 7 session ONNX lain aktif bersamaan di talk-mode (lihat
+	// komentar lebih lengkap di aec/dtlnaec.go), itu thread oversubscription
+	// parah yg terbukti menyebabkan talkmode/session.go's hopWorker
+	// kelaparan CPU di jalan nyata. Nilai 2 (bukan 1) krn TTS tetap perlu
+	// generate secepat mungkin per giliran (bukan real-time-kritis spt AEC,
+	// tapi user tetap menunggu), tapi jauh di bawah default (8 core).
+	opts, err := ort.NewSessionOptions()
+	if err != nil {
+		return nil, fmt.Errorf("NewSessionOptions: %w", err)
+	}
+	defer opts.Destroy()
+	if err := opts.SetIntraOpNumThreads(2); err != nil {
+		return nil, fmt.Errorf("SetIntraOpNumThreads: %w", err)
+	}
+	// allow_spinning=0: TANPA ini thread pool busy-loop menyita CPU signifikan
+	// bahkan saat idle (bug nyata: proses go-voice >200% CPU diam, laptop
+	// panas) -- lihat komentar lebih lengkap di aec/dtlnaec.go.
+	if err := opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0"); err != nil {
+		return nil, fmt.Errorf("AddSessionConfigEntry allow_spinning: %w", err)
+	}
+
 	if e.dp, err = ort.NewDynamicAdvancedSession(filepath.Join(onnxDir, "duration_predictor.onnx"),
-		[]string{"text_ids", "style_dp", "text_mask"}, []string{"duration"}, nil); err != nil {
+		[]string{"text_ids", "style_dp", "text_mask"}, []string{"duration"}, opts); err != nil {
 		return nil, fmt.Errorf("load duration_predictor: %w", err)
 	}
 	if e.textEnc, err = ort.NewDynamicAdvancedSession(filepath.Join(onnxDir, "text_encoder.onnx"),
-		[]string{"text_ids", "style_ttl", "text_mask"}, []string{"text_emb"}, nil); err != nil {
+		[]string{"text_ids", "style_ttl", "text_mask"}, []string{"text_emb"}, opts); err != nil {
 		return nil, fmt.Errorf("load text_encoder: %w", err)
 	}
 	if e.vecEst, err = ort.NewDynamicAdvancedSession(filepath.Join(onnxDir, "vector_estimator.onnx"),
 		[]string{"noisy_latent", "text_emb", "style_ttl", "text_mask", "latent_mask", "total_step", "current_step"},
-		[]string{"denoised_latent"}, nil); err != nil {
+		[]string{"denoised_latent"}, opts); err != nil {
 		return nil, fmt.Errorf("load vector_estimator: %w", err)
 	}
 	if e.vocoder, err = ort.NewDynamicAdvancedSession(filepath.Join(onnxDir, "vocoder.onnx"),
-		[]string{"latent"}, []string{"wav_tts"}, nil); err != nil {
+		[]string{"latent"}, []string{"wav_tts"}, opts); err != nil {
 		return nil, fmt.Errorf("load vocoder: %w", err)
 	}
 	return e, nil

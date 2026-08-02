@@ -62,17 +62,54 @@ func NewEngine(modelDir, tokenizerDir string) (*Engine, error) {
 		return nil, fmt.Errorf("load mel filters: %w", err)
 	}
 
+	// IntraOpNumThreads=2: TANPA ini, default ONNX Runtime membuat thread
+	// pool seukuran SELURUH core CPU fisik per session -- dgn 2 session DI
+	// SINI (encoder+decoder, MASING-MASING dpt thread pool TERPISAH meski
+	// SessionOptions yg sama di-pass ke keduanya -- dikonfirmasi lewat riset,
+	// bukan asumsi: ONNX Runtime default `use_per_session_threads=true`,
+	// jadi "threads=N" di sini berarti N*2 thread nyata utk STT saja) DAN 9
+	// session ONNX lain aktif bersamaan di talk-mode (lihat komentar lebih
+	// lengkap di aec/dtlnaec.go), thread oversubscription total bisa jauh
+	// melebihi 8 core fisik mesin ini.
+	//
+	// RIWAYAT TUNING (jangan naikkan lagi tanpa uji nyata mic+speaker
+	// SUNGGUHAN, bukan cuma microbenchmark headless): threads=4 SEMPAT
+	// dicoba (benchmark headless 2 detik audio: threads=2->9.8s,
+	// threads=4->5.5s, speedup nyata) TAPI terbukti merusak kualitas audio
+	// playback saat diuji end-to-end nyata (suara "putus-putus"/distorsi
+	// SEJAK giliran pertama) -- microbenchmark STT sendirian TIDAK menangkap
+	// efek thread oversubscription thd hopWorker/Speaker yg berjalan
+	// bersamaan. Diturunkan kembali ke 2 (nilai yg SUDAH terverifikasi jernih
+	// end-to-end). Kesimpulan: speedup STT lewat threads lebih tinggi TIDAK
+	// sepadan dgn resiko regresi kualitas audio -- kalau butuh STT lebih
+	// cepat, akar sebenarnya adalah re-export model dgn KV-cache (di luar
+	// scope perbaikan ini), BUKAN menaikkan threads lebih jauh.
+	opts, err := ort.NewSessionOptions()
+	if err != nil {
+		return nil, fmt.Errorf("NewSessionOptions: %w", err)
+	}
+	defer opts.Destroy()
+	if err := opts.SetIntraOpNumThreads(2); err != nil {
+		return nil, fmt.Errorf("SetIntraOpNumThreads: %w", err)
+	}
+	// allow_spinning=0: TANPA ini thread pool busy-loop menyita CPU signifikan
+	// bahkan saat idle (bug nyata: proses go-voice >200% CPU diam, laptop
+	// panas) -- lihat komentar lebih lengkap di aec/dtlnaec.go.
+	if err := opts.AddSessionConfigEntry("session.intra_op.allow_spinning", "0"); err != nil {
+		return nil, fmt.Errorf("AddSessionConfigEntry allow_spinning: %w", err)
+	}
+
 	// Nama input/output sesuai example.py resmi model ini (WebFetch
 	// terverifikasi, lihat plan): encoder input "input_features" -> output
 	// tunggal (hidden states); decoder input "input_ids"+"encoder_hidden_states"
 	// -> output tunggal (logits). TANPA past_key_values (use_cache=false).
 	encoder, err := ort.NewDynamicAdvancedSession(modelDir+"/encoder_model_quantized.onnx",
-		[]string{"input_features"}, []string{"last_hidden_state"}, nil)
+		[]string{"input_features"}, []string{"last_hidden_state"}, opts)
 	if err != nil {
 		return nil, fmt.Errorf("load encoder: %w", err)
 	}
 	decoder, err := ort.NewDynamicAdvancedSession(modelDir+"/decoder_model_quantized.onnx",
-		[]string{"input_ids", "encoder_hidden_states"}, []string{"logits"}, nil)
+		[]string{"input_ids", "encoder_hidden_states"}, []string{"logits"}, opts)
 	if err != nil {
 		encoder.Destroy()
 		return nil, fmt.Errorf("load decoder: %w", err)

@@ -1,6 +1,7 @@
 package wav
 
 import (
+	"math"
 	"os"
 	"testing"
 )
@@ -107,6 +108,80 @@ func TestResampleLinear_sameRateNoOp(t *testing.T) {
 	out := ResampleLinear(in, 16000, 16000)
 	if len(out) != len(in) {
 		t.Fatalf("same-rate harus no-op, len(out)=%d want %d", len(out), len(in))
+	}
+}
+
+func TestResampleHQ_upAndDown(t *testing.T) {
+	in := make([]float32, 44100)
+	up := ResampleHQ(in, 44100, 48000)
+	if len(up) <= len(in) {
+		t.Errorf("resample naik rate harus menambah sample, got %d <= %d", len(up), len(in))
+	}
+	down := ResampleHQ(in, 44100, 16000)
+	if len(down) >= len(in) {
+		t.Errorf("resample turun rate harus mengurangi sample, got %d >= %d", len(down), len(in))
+	}
+}
+
+func TestResampleHQ_sameRateNoOp(t *testing.T) {
+	in := []float32{1, 2, 3, 4}
+	out := ResampleHQ(in, 16000, 16000)
+	if len(out) != len(in) {
+		t.Fatalf("same-rate harus no-op, len(out)=%d want %d", len(out), len(in))
+	}
+}
+
+// genSine: sinyal sinus murni frekuensi hz, durasi 1 detik @ rate — dipakai
+// utk verifikasi anti-aliasing (bandingkan attenuasi ResampleHQ vs
+// ResampleLinear thd sinyal DI ATAS Nyquist target).
+func genSine(hz float64, rate int) []float32 {
+	out := make([]float32, rate)
+	for i := range out {
+		out[i] = float32(math.Sin(2 * math.Pi * hz * float64(i) / float64(rate)))
+	}
+	return out
+}
+
+func rms(s []float32) float64 {
+	var sum float64
+	for _, v := range s {
+		sum += float64(v) * float64(v)
+	}
+	return math.Sqrt(sum / float64(len(s)))
+}
+
+// TestResampleHQ_attenuatesAboveNyquist adalah REGRESSION GUARD utk bug
+// nyata "muffled/underwater" (talkmode/turn.go, ditemukan lewat uji coba
+// mic+speaker sungguhan): downsample 44100->16000 (Nyquist target = 8000Hz)
+// pd sinyal murni 12000Hz (DI ATAS Nyquist target, WAJIB dibuang/diredam
+// tanpa anti-aliasing filter yg benar, kalau tidak ia "terlipat balik" jadi
+// distorsi). ResampleHQ HARUS meredam sinyal ini jauh lebih agresif drpd
+// ResampleLinear (yg cuma smoothing kasar tanpa attenuasi stopband nyata) --
+// kalau assertion ini gagal di masa depan, brt anti-aliasing filter rusak/
+// hilang & bug audio "speaker rusak" itu bisa terulang tanpa disadari lewat
+// unit test biasa (yg cuma cek panjang output, bukan kualitas sinyal).
+func TestResampleHQ_attenuatesAboveNyquist(t *testing.T) {
+	const srcRate = 44100
+	const dstRate = 16000 // Nyquist target = 8000Hz
+	const aboveNyquistHz = 12000.0
+
+	sine := genSine(aboveNyquistHz, srcRate)
+
+	hq := ResampleHQ(sine, srcRate, dstRate)
+	linear := ResampleLinear(sine, srcRate, dstRate)
+
+	rmsIn := rms(sine)
+	rmsHQ := rms(hq)
+	rmsLinear := rms(linear)
+
+	t.Logf("RMS: input=%.4f ResampleHQ=%.4f ResampleLinear=%.4f", rmsIn, rmsHQ, rmsLinear)
+
+	// ResampleHQ WAJIB meredam sinyal di atas Nyquist target jauh lebih kuat
+	// (low-pass FIR eksplisit) drpd ResampleLinear (cuma triangular-kernel
+	// implisit, attenuasi stopband lemah) -- ambang 0.5x longgar krn tujuan
+	// test ini regression guard kasar, bukan pengukuran presisi DSP.
+	if rmsHQ >= rmsLinear*0.5 {
+		t.Errorf("ResampleHQ tidak cukup meredam sinyal di atas Nyquist (rmsHQ=%.4f, rmsLinear=%.4f) -- anti-aliasing filter kemungkinan rusak/hilang", rmsHQ, rmsLinear)
 	}
 }
 

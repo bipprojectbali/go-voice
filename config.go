@@ -39,10 +39,11 @@ type Settings struct {
 
 	CacheDir string `json:"cacheDir"` // kosong = pakai cache dir OS
 
-	// LLMEndpoint: v1 cukup opsional string kosong-default (LLM disambung
-	// eksternal via --llm-endpoint di cmd_talk.go). Persist config LLM lebih
-	// lanjut (API key, dst) ditunda ke v2 — jangan over-engineer sebelum ada
-	// kebutuhan nyata.
+	// LLMEndpoint: URL base proxy LLM OpenAI-compatible (lihat
+	// cmd_talk.go's resolveTalkLLM + llmhook/openai.go). API key SENGAJA
+	// TIDAK dipersist di sini (walau LLM sudah diimplementasikan penuh) —
+	// harus selalu datang dari flag/env tiap kali, jangan pernah ditulis
+	// ke file settings.json (Rule 7: credential/secret leak).
 	LLMEndpoint string `json:"llmEndpoint,omitempty"`
 }
 

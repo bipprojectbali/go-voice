@@ -119,6 +119,13 @@ berulang: uji nyata itu wajib, bukan opsional, sebelum klaim "selesai".
   crash") — puluhan giliran STT→TTS→playback, barge-in trigger nyata,
   transkrip akurat, audio jernih (SETELAH kelima bug di atas diperbaiki
   DAN dgn RAM sistem cukup lega, lihat catatan bug level-sistem).
+- **LLM hook** (`llmhook/openai.go`): diuji nyata via mic+speaker dgn
+  proxy QWEN_PROXY sungguhan — balasan AI relevan thd ucapan user (BUKAN
+  lagi echo transkrip), termasuk balasan multi-kalimat yg benar diucapkan
+  via TTS. `resolveTalkLLM` (`cmd_talk.go`) meresolusi endpoint dari
+  flag>env>settings.json>`.env` (QWEN_PROXY_URL sbg default terakhir),
+  API key TIDAK PERNAH dipersist ke settings.json (Rule 7). Endpoint
+  kosong di semua sumber = tetap mode echo, TANPA error (fallback aman).
 
 ### Yang BELUM diverifikasi (JANGAN klaim selesai tanpa mengecek ulang)
 
@@ -130,13 +137,21 @@ berulang: uji nyata itu wajib, bukan opsional, sebelum klaim "selesai".
    — kalau user bicara cepat berturut-turut, ucapan bisa terbuang
    (`speechEvents penuh`) krn orchestration-loop masih memproses giliran
    sebelumnya. Belum ada UX utk memberi sinyal "sedang diproses" ke user.
-2. **LLM hook belum ada implementasi default** — `llmhook.Hook` cuma
-   interface, `Turn.LLM` di-set `nil` di `cmd_talk.go` (mode echo:
-   transkrip diucapkan ulang). Command `talk` BELUM punya flag
-   `--llm-endpoint` yang berfungsi — user SUDAH menambahkan 4 env var ke
-   `.env` root repo (`CLAUDE_PROXY_URL`, `CLAUDE_PROXY_API_KEY`,
-   `QWEN_PROXY_URL`, `QWEN_PROXY_API_KEY`) tapi implementasi Hook yg
-   membacanya BELUM ditulis.
+2. **LLM hook SUDAH diimplementasikan & diuji nyata (QWEN_PROXY)** —
+   lihat "Yang SUDAH diverifikasi" di atas. Yang BELUM diuji: (a) proxy
+   CLAUDE_PROXY (kredensial sudah ada di `.env`, belum pernah dipakai jadi
+   `--llm-endpoint`/`GOVOICE_LLM_ENDPOINT` di talk-mode — cuma diverifikasi
+   manual via `curl` di sesi ini, endpoint hidup, model tersedia mis.
+   `claude-haiku-4-5-20251001`); (b) latensi LLM proxy ITU SENDIRI
+   signifikan thd total giliran — diukur nyata QWEN_PROXY 7-8.5 detik/
+   panggilan (giliran total 13-19 detik), diduga sebagian krn model
+   "reasoning" QWEN_PROXY menghasilkan `reasoning_content` (diabaikan di
+   `llmhook/openai.go`, TAPI waktu generate-nya tetap kepakai server-side
+   sebelum `content` final tiba) — proxy non-reasoning (mis. Claude Haiku)
+   mungkin lebih cepat, belum diverifikasi ujung-ke-ujung via talk-mode;
+   (c) sesi percakapan panjang (>beberapa giliran) dgn LLM aktif; (d) uji
+   di lingkungan RAM lega (mis. VPS) utk pisahkan efek bug `HALS_OverloadMessage`
+   (lihat di atas) dari latensi LLM murni.
 3. **Model DTLN tanpa hosting publik permanen** — hasil konversi manual
    (TFLite→ONNX via `tf2onnx`), settings.json punya `dtlnUrlBase` KOSONG by
    design (lihat `resolve/dtln.go`) — user wajib `set-url --dtln <url>`
@@ -160,7 +175,7 @@ go-voice/
 ├── stt/                    # Whisper Indonesia: mel + tokenizer + engine + decode
 ├── tts/                    # Supertonic (copy+export dari tts-go)
 ├── normalize/               # normalisasi teks id (copy verbatim dari tts-go)
-├── llmhook/                # interface Hook (belum ada implementasi)
+├── llmhook/                # interface Hook + NewOpenAIHook (proxy OpenAI-compatible)
 ├── talkmode/                # Speaker, Session, RunTurn — orkestrasi giliran
 └── cmd/{aec-smoke,stt-poc,vad-smoke}/  # tool debug/verifikasi manual, BUKAN produksi
 ```
@@ -275,17 +290,37 @@ default URL resmi (resolve otomatis via `go-voice talk`/`stt`).
 
 ## Langkah logis berikutnya (kalau lanjut dari sini)
 
-1. Implementasi default LLM hook (HTTP client ke qwen-proxy/claude-proxy —
-   4 env var sudah ada di `.env` root repo, tinggal ditulis `llmhook.Hook`
-   yg membacanya) + flag `--llm-endpoint` di `cmd_talk.go`. Ini yang paling
-   substansial sekarang — kualitas percakapan dasar (STT/VAD/AEC/TTS/
-   playback) sudah diverifikasi nyata (lihat bug #1-5 di atas), talk-mode
-   masih mode echo (ucapkan ulang transkrip, TANPA LLM sungguhan).
-2. Kalau mau kurangi delay STT lebih jauh (~9.8 detik/giliran pendek
-   terasa lama utk percakapan natural): akar sebenarnya decoder Whisper
-   TANPA KV-cache (`stt/decode.go`, `O(n²)`) — re-export model model dgn
-   KV-cache adalah fix akar (bukan cuma naikkan `SetIntraOpNumThreads`
-   lebih jauh, sudah terbukti merusak kualitas audio, lihat bug #5).
-3. Setelah LLM hook selesai & diuji: pertimbangkan merge `feature/m0-skeleton`
-   ke `main` (branch wajib untuk fitur baru, tunggu konfirmasi eksplisit
-   user sebelum merge — sesuai aturan global).
+1. **Bandingkan latensi CLAUDE_PROXY vs QWEN_PROXY end-to-end via talk-mode**
+   — QWEN_PROXY terukur 7-8.5 detik/panggilan (giliran total 13-19 detik,
+   lihat "Yang BELUM diverifikasi #2" di atas), diduga sebagian krn model
+   reasoning-nya. Uji: `go-voice talk --llm-endpoint "$CLAUDE_PROXY_URL"
+   --llm-api-key "$CLAUDE_PROXY_API_KEY" --llm-model claude-haiku-4-5-20251001`
+   (model non-reasoning tercepat yg tersedia di proxy itu, dikonfirmasi
+   hidup via `curl /v1/models` — 2.1 detik utk satu panggilan singkat
+   standalone, TAPI belum diukur end-to-end talk-mode dgn STT+TTS
+   bersamaan). Kalau lebih cepat & kualitas balasan setara/lebih baik,
+   pertimbangkan ganti default `resolveTalkLLM` (`cmd_talk.go`) dari
+   QWEN_PROXY ke CLAUDE_PROXY — TUNGGU keputusan user eksplisit, jangan
+   ganti default diam-diam.
+2. **Uji talk-mode di VPS RAM besar (36GB)** — mesin dev saat ini
+   (MacBook Air M1 8GB, fanless) sesekali kena bug level-sistem
+   `HALS_OverloadMessage` (lihat catatan di atas) walau RAM "terlihat"
+   lega di Activity Monitor (compressor menyerap sisa `unused`, `vm_stat`
+   nunjukkan `Pages free` kecil). VPS RAM lega akan memisahkan efek bug
+   level-OS ini dari latensi LLM murni — TAPI VPS biasanya tanpa
+   mic+speaker fisik/CoreAudio (`audioio/` pakai malgo, backend beda per
+   OS) — perlu dicek dulu apakah VPS target Linux (ALSA/PulseAudio) atau
+   akan diakses lewat UI (lihat poin #3).
+3. **Kalau mau tambah UI utk uji coba di VPS**: didiskusikan setelah poin
+   #1-2 selesai — belum ada keputusan desain (web UI vs TUI remote vs
+   lainnya), jangan asumsikan bentuknya sebelum user jelaskan kebutuhan.
+4. Kalau mau kurangi delay STT lebih jauh (~9.8 detik/giliran pendek
+   terasa lama utk percakapan natural, TERPISAH dari latensi LLM di poin
+   #1): akar sebenarnya decoder Whisper TANPA KV-cache (`stt/decode.go`,
+   `O(n²)`) — re-export model dgn KV-cache adalah fix akar (bukan cuma
+   naikkan `SetIntraOpNumThreads` lebih jauh, sudah terbukti merusak
+   kualitas audio, lihat bug #5).
+5. Setelah LLM hook diuji cukup (proxy tercepat dipilih, VPS diverifikasi):
+   pertimbangkan merge `feature/m0-skeleton` ke `main` (branch wajib untuk
+   fitur baru, tunggu konfirmasi eksplisit user sebelum merge — sesuai
+   aturan global).

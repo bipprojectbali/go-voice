@@ -17,6 +17,12 @@ import (
 var version = "dev"
 
 func main() {
+	// Muat .env di cwd sebelum apa pun lain — cuma fallback opsional utk
+	// credential proxy LLM (lihat dotenv.go), diam kalau file tidak ada.
+	if err := loadDotEnv(".env"); err != nil {
+		printError("%v", err)
+		os.Exit(1)
+	}
 	if err := newRootCmd().Execute(); err != nil {
 		printError("%v", err)
 		os.Exit(1)

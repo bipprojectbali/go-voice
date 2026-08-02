@@ -310,9 +310,9 @@ func (s *Session) orchestrationLoop(ctx context.Context) {
 }
 
 func (s *Session) processTurn(ctx context.Context, audio []float32) {
-	transcript, reply, pcm, err := RunTurn(ctx, s.cfg.Turn, s.history, audio)
+	transcript, reply, pcm, err := RunTurn(ctx, s.cfg.Turn, s.history, audio, s.cfg.OnLog)
 	if err != nil {
-		s.cfg.OnLog("RunTurn error: %v", err)
+		s.cfg.OnLog("[%s] RunTurn error: %v", time.Now().Format(timeStampFmt), err)
 		s.setState(Idle)
 		return
 	}

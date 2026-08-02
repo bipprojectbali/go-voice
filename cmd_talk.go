@@ -12,6 +12,7 @@ import (
 	ort "github.com/yalue/onnxruntime_go"
 
 	"go-voice/aec"
+	"go-voice/llmhook"
 	"go-voice/resolve"
 	"go-voice/stt"
 	"go-voice/talkmode"
@@ -20,16 +21,16 @@ import (
 )
 
 // newTalkCmd: `go-voice talk` — mode percakapan full-duplex, command UTAMA
-// go-voice (mic+speaker real-time, AEC neural, barge-in). Tanpa
-// --llm-endpoint (belum diimplementasikan di v1 — lihat llmhook/hook.go):
-// mode echo, transkrip diucapkan ulang TANPA LLM — cukup utk verifikasi
-// AEC+VAD+STT+TTS bisa jalan bersamaan tanpa loop, tanpa bergantung proxy
-// eksternal.
+// go-voice (mic+speaker real-time, AEC neural, barge-in). LLM opsional:
+// tanpa endpoint terisi (flag/env/settings/.env QWEN_PROXY_URL, lihat
+// resolveTalkLLM) tetap mode echo, transkrip diucapkan ulang TANPA LLM —
+// fallback aman, tidak pernah error krn LLM tidak dikonfigurasi.
 func newTalkCmd() *cobra.Command {
 	var dtlnDir, whisperModelDir, whisperTokenizerDir, ttsModelDir, vadDir, libPath string
 	var voiceID, lang string
 	var seed int64
 	var duckGain float32
+	var llmEndpoint, llmAPIKey, llmModel string
 
 	cmd := &cobra.Command{
 		Use:           "talk",
@@ -49,6 +50,9 @@ func newTalkCmd() *cobra.Command {
 				lang:                lang,
 				seed:                seed,
 				duckGain:            duckGain,
+				llmEndpoint:         llmEndpoint,
+				llmAPIKey:           llmAPIKey,
+				llmModel:            llmModel,
 			})
 		},
 	}
@@ -62,6 +66,9 @@ func newTalkCmd() *cobra.Command {
 	cmd.Flags().StringVar(&lang, "lang", "id", "bahasa: id, en")
 	cmd.Flags().Int64Var(&seed, "seed", 42, "seed RNG TTS (deterministik)")
 	cmd.Flags().Float32Var(&duckGain, "duck-gain", talkmode.DefaultDuckGain, "skala playback saat AI bicara (barge-in aktif)")
+	cmd.Flags().StringVar(&llmEndpoint, "llm-endpoint", "", "URL base LLM proxy OpenAI-compatible (default: settings.json atau env QWEN_PROXY_URL; kosong semua = mode echo)")
+	cmd.Flags().StringVar(&llmAPIKey, "llm-api-key", "", "API key LLM proxy (default: env QWEN_PROXY_API_KEY / CLAUDE_PROXY_API_KEY)")
+	cmd.Flags().StringVar(&llmModel, "llm-model", "", "model id LLM (default: qwen3.7-plus)")
 	return cmd
 }
 
@@ -70,6 +77,7 @@ type talkOptions struct {
 	voiceID, lang                                                               string
 	seed                                                                        int64
 	duckGain                                                                    float32
+	llmEndpoint, llmAPIKey, llmModel                                            string
 }
 
 func runTalk(opts talkOptions) error {
@@ -140,6 +148,8 @@ func runTalk(opts talkOptions) error {
 	}
 	defer voice.Destroy()
 
+	llmHook, llmModel := resolveTalkLLM(opts, &settings)
+
 	session, err := talkmode.NewSession(talkmode.SessionConfig{
 		AEC:      echoCanceller,
 		VAD:      vadDetector,
@@ -151,7 +161,7 @@ func runTalk(opts talkOptions) error {
 			Voice: voice,
 			Lang:  opts.lang,
 			Seed:  opts.seed,
-			LLM:   nil, // mode echo v1 (lihat komentar newTalkCmd)
+			LLM:   llmHook, // nil = mode echo (fallback aman, lihat resolveTalkLLM)
 		},
 		OnLog: func(format string, args ...any) {
 			fmt.Fprintf(os.Stderr, format+"\n", args...)
@@ -169,7 +179,11 @@ func runTalk(opts talkOptions) error {
 	}
 	defer session.Stop()
 
-	printSuccess("go-voice talk aktif — mic+speaker real-time (mode echo, tanpa LLM). Ctrl+C utk keluar.")
+	if llmHook != nil {
+		printSuccess("go-voice talk aktif — mic+speaker real-time (LLM aktif: %s). Ctrl+C utk keluar.", llmModel)
+	} else {
+		printSuccess("go-voice talk aktif — mic+speaker real-time (mode echo, tanpa LLM). Ctrl+C utk keluar.")
+	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
@@ -302,4 +316,50 @@ func resolveTalkTTS(flag string, settings *Settings) (string, error) {
 	}
 	sp.succeed(dim("model TTS dimuat"))
 	return dir, nil
+}
+
+// defaultLLMModel: model id default kalau --llm-model/GOVOICE_LLM_MODEL
+// tidak diisi — dikonfirmasi LANGSUNG hidup di endpoint QWEN_PROXY (bukan
+// asumsi dari dokumentasi), bukan hardcode permanen (overridable via flag).
+const defaultLLMModel = "qwen3.7-plus"
+
+// resolveTalkLLM meresolusi llmhook.Hook dari precedence flag > env >
+// settings.json > env QWEN_PROXY_URL (default proxy, sesuai keputusan
+// desain — user sudah taruh credential-nya di .env root repo, lihat
+// dotenv.go's loadDotEnv yg dipanggil di main() sebelum ini). Endpoint
+// kosong di SEMUA sumber = mode echo (llmHook nil), BUKAN error — LLM
+// selalu opsional, talk-mode tetap berguna tanpa LLM (verifikasi
+// AEC+VAD+STT+TTS).
+//
+// API key SENGAJA TIDAK dipersist ke settings.json (lihat komentar
+// Settings.LLMEndpoint di config.go) — hanya endpoint URL yg boleh
+// disimpan, API key HARUS selalu datang dari flag/env tiap kali.
+func resolveTalkLLM(opts talkOptions, settings *Settings) (hook llmhook.Hook, model string) {
+	endpoint := firstNonEmpty(
+		opts.llmEndpoint,
+		envOr("GOVOICE_LLM_ENDPOINT", ""),
+		settings.LLMEndpoint,
+		envOr("QWEN_PROXY_URL", ""),
+	)
+	if endpoint == "" {
+		return nil, ""
+	}
+	apiKey := firstNonEmpty(
+		opts.llmAPIKey,
+		envOr("GOVOICE_LLM_API_KEY", ""),
+		envOr("QWEN_PROXY_API_KEY", ""),
+		envOr("CLAUDE_PROXY_API_KEY", ""),
+	)
+	model = firstNonEmpty(opts.llmModel, envOr("GOVOICE_LLM_MODEL", ""), defaultLLMModel)
+
+	if endpoint != settings.LLMEndpoint {
+		settings.LLMEndpoint = endpoint
+		saveSettings(*settings) //nolint: kemudahan pakai berikutnya; abaikan error tulis (endpoint bukan data kritis)
+	}
+
+	return llmhook.NewOpenAIHook(llmhook.OpenAIConfig{
+		BaseURL: endpoint,
+		APIKey:  apiKey,
+		Model:   model,
+	}), model
 }

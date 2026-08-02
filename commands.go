@@ -97,7 +97,7 @@ func runConfigShow() error {
 	fmt.Println(bold("Settings") + dim(" ("+path+")"))
 	fmt.Printf("  %-24s %s\n", "libUrl", s.LibURL)
 	fmt.Printf("  %-24s %s\n", "libSha256", shortHash(s.LibSHA256))
-	fmt.Printf("  %-24s %s\n", "dtlnUrlBase", emptyOrDim(s.DTLNURLBase))
+	fmt.Printf("  %-24s %s\n", "dtlnUrlBase", emptyOrDim(s.DTLNURLBase, "belum diset — lihat 'go-voice set-url --dtln <url>'"))
 	fmt.Printf("  %-24s %s\n", "whisperModelUrlBase", s.WhisperModelURLBase)
 	fmt.Printf("  %-24s %s\n", "whisperTokenizerUrlBase", s.WhisperTokenizerURLBase)
 	fmt.Printf("  %-24s %s\n", "vadUrl", s.VADURL)
@@ -108,6 +108,10 @@ func runConfigShow() error {
 		cache = dim("(default cache dir OS)")
 	}
 	fmt.Printf("  %-24s %s\n", "cacheDir", cache)
+	// API key TIDAK pernah ditampilkan di sini (dan tidak pernah dipersist
+	// ke settings.json sama sekali — lihat komentar Settings.LLMEndpoint)
+	// — hanya endpoint URL, bukan credential (Rule 7).
+	fmt.Printf("  %-24s %s\n", "llmEndpoint", emptyOrDim(s.LLMEndpoint, "belum diset — lihat 'go-voice talk --llm-endpoint <url>' atau .env QWEN_PROXY_URL"))
 	return nil
 }
 
@@ -170,9 +174,13 @@ func shortHash(h string) string {
 	return h
 }
 
-func emptyOrDim(s string) string {
+// emptyOrDim menampilkan s, atau hint (di-dim) kalau s kosong. hint harus
+// menyebut cara mengisi field yg BERSANGKUTAN — jangan pakai pesan generik
+// yg menyebut command lain (bug lama: llmEndpoint sempat menyarankan
+// 'set-url --dtln', yg tidak ada hubungannya).
+func emptyOrDim(s, hint string) string {
 	if s == "" {
-		return dim("(belum diset — lihat 'go-voice set-url --dtln <url>')")
+		return dim("(" + hint + ")")
 	}
 	return s
 }

@@ -1,0 +1,12 @@
+# build artifacts
+go-voice
+bin/
+
+# generated audio
+*.wav
+
+# downloaded model assets (resolved via resolve/, tidak di-commit)
+assets/
+
+# env lokal
+.env

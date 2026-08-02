@@ -8,5 +8,11 @@ bin/
 # downloaded model assets (resolved via resolve/, tidak di-commit)
 assets/
 
+# model DTLN hasil konversi TFLite->ONNX dipakai cmd/aec-smoke (5-10MB/file,
+# diturunkan dari breizhn/DTLN-aec via tf2onnx) - cara regenerasi lihat
+# tts-go/spike/aec-poc/cmd/dtln-probe/README.md
+cmd/aec-smoke/models/
+cmd/aec-smoke/sample-tts.wav
+
 # env lokal
 .env

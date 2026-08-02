@@ -14,5 +14,10 @@ assets/
 cmd/aec-smoke/models/
 cmd/aec-smoke/sample-tts.wav
 
+# model Silero VAD (2.2MB, dari snakers4/silero-vad) - diunduh via
+# resolve.EnsureVAD produksi; utk dev lokal unduh manual ke vad/testdata/
+# (lihat vad/README.md) supaya go test ./vad/... bisa verifikasi thd fixture
+vad/testdata/silero_vad.onnx
+
 # env lokal
 .env

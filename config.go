@@ -34,6 +34,9 @@ type Settings struct {
 	VADURL    string `json:"vadUrl"`
 	VADSHA256 string `json:"vadSha256"`
 
+	TTSURL    string `json:"ttsUrl"`
+	TTSSHA256 string `json:"ttsSha256"`
+
 	CacheDir string `json:"cacheDir"` // kosong = pakai cache dir OS
 
 	// LLMEndpoint: v1 cukup opsional string kosong-default (LLM disambung
@@ -55,6 +58,8 @@ func defaultSettings() Settings {
 		WhisperModelURLBase:     resolve.WhisperModelDefaultURLBase,
 		WhisperTokenizerURLBase: resolve.WhisperTokenizerDefaultURLBase,
 		VADURL:                  resolve.VADDefaultURL,
+		TTSURL:                  resolve.TTSArchiveDefaultURL,
+		TTSSHA256:               resolve.TTSArchiveSHA256,
 		CacheDir:                "",
 	}
 }
@@ -117,6 +122,9 @@ func mergeDefaults(s Settings) Settings {
 	}
 	if s.VADURL == "" {
 		s.VADURL = d.VADURL
+	}
+	if s.TTSURL == "" {
+		s.TTSURL = d.TTSURL
 	}
 	return s
 }

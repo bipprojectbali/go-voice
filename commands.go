@@ -24,7 +24,7 @@ func newConfigCmd() *cobra.Command {
 }
 
 func newSetURLCmd() *cobra.Command {
-	var lib, dtln, whisperModel, whisperTokenizer, vad string
+	var lib, dtln, whisperModel, whisperTokenizer, vad, ttsModel string
 	cmd := &cobra.Command{
 		Use:           "set-url",
 		Short:         "Ubah URL unduh salah satu aset (hash di-reset → trust-on-first)",
@@ -33,13 +33,13 @@ func newSetURLCmd() *cobra.Command {
 		SilenceErrors: true,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			given := 0
-			for _, v := range []string{lib, dtln, whisperModel, whisperTokenizer, vad} {
+			for _, v := range []string{lib, dtln, whisperModel, whisperTokenizer, vad, ttsModel} {
 				if v != "" {
 					given++
 				}
 			}
 			if given != 1 {
-				return fmt.Errorf("beri tepat satu: --lib, --dtln, --whisper-model, --whisper-tokenizer, atau --vad")
+				return fmt.Errorf("beri tepat satu: --lib, --dtln, --whisper-model, --whisper-tokenizer, --vad, atau --tts-model")
 			}
 			switch {
 			case lib != "":
@@ -50,8 +50,10 @@ func newSetURLCmd() *cobra.Command {
 				return runSetURL("whisper-model", whisperModel)
 			case whisperTokenizer != "":
 				return runSetURL("whisper-tokenizer", whisperTokenizer)
-			default:
+			case vad != "":
 				return runSetURL("vad", vad)
+			default:
+				return runSetURL("tts-model", ttsModel)
 			}
 		},
 	}
@@ -60,6 +62,7 @@ func newSetURLCmd() *cobra.Command {
 	cmd.Flags().StringVar(&whisperModel, "whisper-model", "", "URL base folder model Whisper ONNX")
 	cmd.Flags().StringVar(&whisperTokenizer, "whisper-tokenizer", "", "URL base folder tokenizer Whisper")
 	cmd.Flags().StringVar(&vad, "vad", "", "URL model Silero VAD")
+	cmd.Flags().StringVar(&ttsModel, "tts-model", "", "URL arsip model TTS Supertonic (tar.gz)")
 	return cmd
 }
 
@@ -98,6 +101,8 @@ func runConfigShow() error {
 	fmt.Printf("  %-24s %s\n", "whisperModelUrlBase", s.WhisperModelURLBase)
 	fmt.Printf("  %-24s %s\n", "whisperTokenizerUrlBase", s.WhisperTokenizerURLBase)
 	fmt.Printf("  %-24s %s\n", "vadUrl", s.VADURL)
+	fmt.Printf("  %-24s %s\n", "ttsUrl", s.TTSURL)
+	fmt.Printf("  %-24s %s\n", "ttsSha256", shortHash(s.TTSSHA256))
 	cache := s.CacheDir
 	if cache == "" {
 		cache = dim("(default cache dir OS)")
@@ -130,6 +135,9 @@ func runSetURL(which, url string) error {
 	case "vad":
 		s.VADURL = url
 		s.VADSHA256 = ""
+	case "tts-model":
+		s.TTSURL = url
+		s.TTSSHA256 = ""
 	}
 	if err := saveSettings(s); err != nil {
 		return err

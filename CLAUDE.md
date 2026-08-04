@@ -122,8 +122,14 @@ berulang: uji nyata itu wajib, bukan opsional, sebelum klaim "selesai".
 - **LLM hook** (`llmhook/openai.go`): diuji nyata via mic+speaker dgn
   proxy QWEN_PROXY sungguhan — balasan AI relevan thd ucapan user (BUKAN
   lagi echo transkrip), termasuk balasan multi-kalimat yg benar diucapkan
-  via TTS. `resolveTalkLLM` (`cmd_talk.go`) meresolusi endpoint dari
-  flag>env>settings.json>`.env` (QWEN_PROXY_URL sbg default terakhir),
+  via TTS. Juga diuji thd CLAUDE_PROXY (model `claude-haiku-4-5-20251001`
+  dkk, lihat `curl {url}/v1/models`) — **CLAUDE_PROXY berasal dari sesi/
+  langganan Claude Code user** (bukan API Anthropic langsung dgn billing
+  terpisah), jadi kuota/rate-limit-nya kemungkinan terikat pemakaian
+  Claude Code, bukan API key Anthropic independen — relevan kalau nanti
+  talk-mode dipakai berat/lama & user heran kenapa "kena limit". `resolveTalkLLM`
+  (`cmd_talk.go`) meresolusi endpoint dari flag>env>settings.json>`.env`
+  (QWEN_PROXY_URL sbg default terakhir),
   API key TIDAK PERNAH dipersist ke settings.json (Rule 7). Endpoint
   kosong di semua sumber = tetap mode echo, TANPA error (fallback aman).
 
@@ -137,21 +143,19 @@ berulang: uji nyata itu wajib, bukan opsional, sebelum klaim "selesai".
    — kalau user bicara cepat berturut-turut, ucapan bisa terbuang
    (`speechEvents penuh`) krn orchestration-loop masih memproses giliran
    sebelumnya. Belum ada UX utk memberi sinyal "sedang diproses" ke user.
-2. **LLM hook SUDAH diimplementasikan & diuji nyata (QWEN_PROXY)** —
-   lihat "Yang SUDAH diverifikasi" di atas. Yang BELUM diuji: (a) proxy
-   CLAUDE_PROXY (kredensial sudah ada di `.env`, belum pernah dipakai jadi
-   `--llm-endpoint`/`GOVOICE_LLM_ENDPOINT` di talk-mode — cuma diverifikasi
-   manual via `curl` di sesi ini, endpoint hidup, model tersedia mis.
-   `claude-haiku-4-5-20251001`); (b) latensi LLM proxy ITU SENDIRI
-   signifikan thd total giliran — diukur nyata QWEN_PROXY 7-8.5 detik/
-   panggilan (giliran total 13-19 detik), diduga sebagian krn model
-   "reasoning" QWEN_PROXY menghasilkan `reasoning_content` (diabaikan di
-   `llmhook/openai.go`, TAPI waktu generate-nya tetap kepakai server-side
-   sebelum `content` final tiba) — proxy non-reasoning (mis. Claude Haiku)
-   mungkin lebih cepat, belum diverifikasi ujung-ke-ujung via talk-mode;
-   (c) sesi percakapan panjang (>beberapa giliran) dgn LLM aktif; (d) uji
-   di lingkungan RAM lega (mis. VPS) utk pisahkan efek bug `HALS_OverloadMessage`
-   (lihat di atas) dari latensi LLM murni.
+2. **LLM hook SUDAH diimplementasikan & diuji nyata (QWEN_PROXY DAN
+   CLAUDE_PROXY)** — lihat "Yang SUDAH diverifikasi" di atas. Yang BELUM
+   diuji: (a) sesi percakapan panjang (>beberapa giliran) dgn LLM aktif;
+   (b) uji di lingkungan RAM lega (mis. VPS) utk pisahkan efek bug
+   `HALS_OverloadMessage` (lihat di atas) dari latensi LLM murni. **SUDAH
+   diperbaiki bug nyata**: `resolveTalkLLM` (`cmd_talk.go`) SEMPAT
+   auto-persist endpoint ke `settings.json` tiap kali beda dari yg
+   tersimpan — efeknya sekali user coba `--llm-endpoint` proxy lain utk
+   uji coba, endpoint itu "nyangkut" permanen TAPI API key tetap fallback
+   ke urutan lain (`QWEN_PROXY_API_KEY` duluan) — kombinasi endpoint-A +
+   apiKey-B mismatch, HTTP 401 TANPA sinyal penyebabnya. Fix: endpoint LLM
+   TIDAK PERNAH ditulis balik ke settings.json lagi, selalu diresolusi
+   ulang dari flag>env>`.env` tiap run (konsisten dgn field settings lain).
 3. **Model DTLN tanpa hosting publik permanen** — hasil konversi manual
    (TFLite→ONNX via `tf2onnx`), settings.json punya `dtlnUrlBase` KOSONG by
    design (lihat `resolve/dtln.go`) — user wajib `set-url --dtln <url>`
@@ -160,6 +164,18 @@ berulang: uji nyata itu wajib, bukan opsional, sebelum klaim "selesai".
 4. **Audio >30 detik per giliran** — `stt/chunk.go` sengaja TIDAK
    implementasi sliding-window, cuma window native Whisper 30s. Cukup utk
    giliran percakapan pendek (target utama), bukan transkripsi panjang.
+5. **Bagian VAD hangover 160ms, barge-in RMS v2, ListenTimeout,
+   backchannel exemption BELUM diuji nyata setelah diimplementasikan** —
+   lihat pola arsitektur #11-14. Barge-in v2 SUDAH diuji nyata sekali
+   (giliran multi-kalimat panjang berhasil diinterupsi, log `barge-in
+   terdeteksi` muncul tepat waktu) SEBELUM refactor RMS guard v1->v2 &
+   sebelum ListenTimeout/backchannel ditambahkan — verifikasi ITU
+   dilakukan thd kode versi sebelumnya (holdoff Silero VAD v1, bukan RMS
+   v2 skrg). `SpeechHangover=160ms` (turun dari 600ms awal) BELUM diuji
+   nyata sama sekali — cuma diverifikasi lewat pengukuran offline thd
+   file WAV, BUKAN percakapan mic+speaker sungguhan. JANGAN klaim "barge-in
+   v2 bekerja" atau "kalimat berkoma tidak terpotong" tanpa uji nyata
+   ulang thd kode SEKARANG.
 
 ## Struktur
 
@@ -176,7 +192,12 @@ go-voice/
 ├── tts/                    # Supertonic (copy+export dari tts-go)
 ├── normalize/               # normalisasi teks id (copy verbatim dari tts-go)
 ├── llmhook/                # interface Hook + NewOpenAIHook (proxy OpenAI-compatible)
-├── talkmode/                # Speaker, Session, RunTurn — orkestrasi giliran
+├── talkmode/                # orkestrasi giliran, dipecah per tanggung jawab:
+│   ├── session.go          #   Session lifecycle (NewSession/Start/Stop/state)
+│   ├── hop.go               #   onHop/hopWorker/processHop/evaluateSpeechGate/handleBargeIn (real-time mic-loop)
+│   ├── orchestration.go     #   orchestrationLoop/processTurn/waitPlaybackDone/buildTurnHistory
+│   ├── turn.go               #   RunTurn (STT->LLM->TTS) + isBackchannel
+│   └── speaker.go, state.go  #   Speaker antrian playback, TurnState enum
 └── cmd/{aec-smoke,stt-poc,vad-smoke}/  # tool debug/verifikasi manual, BUKAN produksi
 ```
 
@@ -189,9 +210,10 @@ go-voice/
 2. **Dua granularity audio berbeda yang HARUS disatukan manual**: AEC
    beroperasi per `aec.BlockShift` (128 sample/8ms), VAD per `vad.ChunkSize`
    (512 sample/32ms) — rasio 4:1 pas, tapi `vad.Detector.Process` MEWAJIBKAN
-   ukuran chunk persis. `talkmode/session.go`'s `vadPending` buffer
-   menangani ini — JANGAN panggil `VAD.Process` langsung dari hop AEC tanpa
-   buffer ini (bug nyata yang pernah terjadi & diperbaiki, lihat commit M4).
+   ukuran chunk persis. `talkmode/hop.go`'s `vadPending` buffer (field-nya
+   ada di `Session` struct, `session.go`) menangani ini — JANGAN panggil
+   `VAD.Process` langsung dari hop AEC tanpa buffer ini (bug nyata yang
+   pernah terjadi & diperbaiki, lihat commit M4).
 
 3. **State machine giliran mengikuti PLAYBACK NYATA, bukan sinyal "sudah
    di-generate"**: `Session.processTurn` set status `Speaking` lalu
@@ -229,7 +251,7 @@ go-voice/
    berharap hasilnya sama.
 
 8. **`onHop` HANYA copy ke channel, TIDAK PERNAH panggil AEC/VAD/BargeIn
-   langsung** (`talkmode/session.go`) — `onHop` dipanggil di thread
+   langsung** (`talkmode/hop.go`) — `onHop` dipanggil di thread
    real-time CoreAudio (kontrak semua API audio: dilarang alokasi/blocking/
    cgo panjang di situ). Kerja berat ada di `processHop`, dijalankan
    `hopWorker` goroutine terpisah (dikunci `runtime.LockOSThread()`) yg
@@ -257,6 +279,53 @@ go-voice/
     utk PCM TTS sebelum `Speaker.Feed`. `ResampleLinear` TETAP dipakai apa
     adanya di jalur STT/AEC (feature extraction, exact-match numerik
     Python, BUKAN playback — telinga manusia tidak mendengarnya langsung).
+
+11. **`SpeechHangover=160ms`** (`talkmode/session.go`) — jeda hening
+    MINIMUM sebelum ucapan user dianggap selesai (`evaluateSpeechGate` di
+    `hop.go`). Nilai ini DIUKUR LANGSUNG dari data project sendiri (jeda
+    koma sesungguhnya via pipeline Silero VAD produksi = 160ms pd kalimat
+    uji "Kalau kamu bisa mendengarku, tolong balas ya." — BUKAN port kasar
+    dari nilai lain). Riwayat: versi PERTAMA fix bug pemotongan kalimat
+    prematur sempat pakai 600ms (port dari `FarHoldoff` v1 barge-in,
+    konteksnya beda) — diturunkan ke 160ms SETELAH pengukuran ulang thd
+    data nyata menunjukkan itu jauh lebih konservatif dari yg diperlukan.
+    JANGAN naikkan lagi tanpa data baru dari uji nyata.
+
+12. **`ListenTimeout=4s`** (`talkmode/session.go`, dicek di `processHop`
+    SEBELUM `AEC.Process` — lihat `hop.go`) — batas Listening pasca-
+    barge-in (lihat `handleBargeIn`) TANPA ucapan susulan sebelum kembali
+    Idle scr paksa. Mitigasi kasus tepi: barge-in trigger dari RMS energy
+    guard (lihat poin #13) yg NILAI belum final bisa false-positive, tanpa
+    timeout ini sesi menggantung selamanya di `Listening`. Nilai 4 detik
+    BELUM diverifikasi empiris (beda dari `SpeechHangover` di atas) — cuma
+    estimasi akal sehat, WAJIB dituning ulang stlh uji nyata.
+
+13. **Far-end guard barge-in v2: RMS energi real-time, BUKAN Silero VAD +
+    holdoff waktu (v1)** (`vad/bargein.go`) — v1 (holdoff 600ms berbasis
+    Silero VAD far-end) TERBUKTI GAGAL utk ucapan panjang: prob Silero pd
+    sinyal far-end TTS MURNI tetap >=0.3 di 73.9% chunk sepanjang kalimat
+    4.3 detik (diverifikasi langsung, bukan asumsi) — holdoff terus
+    diperpanjang SELAMA AI bersuara, gate praktis TIDAK PERNAH terbuka.
+    v2 membandingkan RMS mic vs RMS far-end SAAT INI (`FarEnergyRatio=3.0`)
+    + noise-floor mic ter-adaptasi EMA (`MicNoiseMargin=6.0`) — independen
+    dari durasi ucapan AI. **Kedua nilai constant itu estimasi AWAL** dari
+    data lama (`aec-smoke-clean.wav`/`aec-smoke-raw.wav`, skenario user
+    DIAM total) — BELUM diverifikasi empiris thd skenario user BENAR-BENAR
+    menyela (RMS ucapan manusia sungguhan blm terukur), WAJIB dituning
+    ulang kalau uji nyata menunjukkan false-trigger/tidak-trigger.
+    `BargeInDetector` v2 juga cuma pakai SATU sesi Silero (mic), far-end
+    TIDAK LAGI Silero (mengurangi 1 dari 11 sesi ONNX aktif).
+
+14. **`isBackchannel` melewati LLM+TTS utk kata pengisi** (`talkmode/turn.go`)
+    — transkrip yg SAMA PERSIS dgn satu kata di `backchannelWords` (mis.
+    "hmm"/"oh"/"iya", daftar BELUM final/blm diverifikasi empiris) atau
+    kosong, `RunTurn` return `ErrBackchannel`, `processTurn` (`orchestration.go`)
+    skip TTS+histori+Speaking, langsung kembali Idle. CATATAN ARSITEKTUR:
+    kalau giliran berasal dari barge-in, audio AI SUDAH TERLANJUR di-flush
+    SEBELUM STT tahu isinya cuma backchannel (trade-off sadar demi latensi
+    — barge-in trigger dari RMS+Silero real-time, BUKAN nunggu STT) — yg
+    dicegah heuristik ini CUMA round-trip LLM+TTS percuma, BUKAN mencegah
+    audio AI sempat terpotong sesaat.
 
 ## Verifikasi sebelum klaim "selesai"
 

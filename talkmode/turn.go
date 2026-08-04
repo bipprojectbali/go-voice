@@ -2,7 +2,9 @@ package talkmode
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"go-voice/aec"
@@ -12,6 +14,14 @@ import (
 	"go-voice/tts"
 	"go-voice/wav"
 )
+
+// ErrBackchannel: sentinel error dari RunTurn saat transkrip terdeteksi
+// cuma kata pengisi (lihat isBackchannel) — dicek via errors.Is oleh
+// pemanggil (session.go's processTurn) utk skip SISA giliran (TTS,
+// Speaking, histori) tanpa dianggap kegagalan sungguhan. BUKAN error biasa
+// (giliran ini "berhasil" dlm arti STT jalan normal, cuma sengaja tidak
+// dilanjutkan) — dibedakan dari error STT/LLM/TTS lain yg memang gagal.
+var ErrBackchannel = errors.New("talkmode: transkrip terdeteksi backchannel, giliran dilewati")
 
 // TurnDeps: dependency yang dibutuhkan satu giliran penuh (STT->LLM->TTS).
 // Dikumpulkan jadi satu struct supaya Session bisa mem-passing-kan tanpa
@@ -30,6 +40,50 @@ type TurnDeps struct {
 // (mis. bug STT ~9.8s/giliran tanpa KV-cache, lihat CLAUDE.md) tanpa
 // tanggal penuh (log ini utk sesi interaktif, bukan arsip lintas hari).
 const timeStampFmt = "15:04:05.000"
+
+// backchannelWords: kata pengisi Indonesia+Inggris pendek yg TIDAK
+// mencerminkan niat menyela sungguhan (mis. diucapkan reflektif sambil AI
+// masih bicara panjang) -- port konsep dari riset pembanding voice-agent
+// (miniVoxSetu's "B6 backchannel detection": kata spt "uh-huh"/"haan"/
+// "accha" TIDAK memicu full interrupt). Daftar INI, BUKAN daftar final --
+// diverifikasi cukup masuk akal utk bahasa Indonesia sehari-hari, TAPI
+// belum diuji empiris (transkrip STT nyata blm dikumpulkan utk validasi
+// daftar ini) -- WAJIB direvisi kalau uji nyata menunjukkan kata umum lain
+// yg sering keliru dianggap giliran penuh, atau kata di sini ternyata
+// justru sering jadi awal kalimat sungguhan (mis. "oh" diikuti pertanyaan).
+var backchannelWords = map[string]bool{
+	"hmm": true, "hm": true, "oh": true, "ah": true,
+	"iya": true, "ya": true, "yaa": true, "oke": true, "ok": true,
+	"eh": true, "em": true, "mm": true, "hah": true,
+	"uh-huh": true, "mhm": true, "mmhm": true,
+}
+
+// isBackchannel: heuristik "giliran ini cuma kata pengisi, bukan niat
+// bicara sungguhan" -- dicek SETELAH STT (baru tahu isi kata), SEBELUM
+// panggil LLM (hindari boros satu round-trip LLM+TTS + balasan aneh thd
+// kata pengisi, lihat RunTurn). CATATAN ARSITEKTUR PENTING: kalau giliran
+// ini berasal dari barge-in (session.go's handleBargeIn), audio AI SUDAH
+// TERLANJUR di-flush SEBELUM STT tahu isinya cuma backchannel -- trade-off
+// SADAR demi latensi rendah (barge-in trigger dari RMS+Silero real-time,
+// BUKAN nunggu STT, sama alasannya dgn riset pembanding telnyx-onset yg
+// pilih VAD lokal drpd transcript-based krn "categorically faster"). Yang
+// dicegah heuristik ini CUMA round-trip LLM+TTS percuma + balasan janggal,
+// BUKAN mencegah audio AI sempat terpotong sesaat oleh kata pengisi.
+//
+// Heuristik: transkrip (setelah trim+lowercase+buang tanda baca ujung)
+// SAMA PERSIS dgn satu kata di backchannelWords -- sengaja KONSERVATIF
+// (bukan cocokkan substring/prefix, bukan cuma "kata pertama") supaya
+// tidak salah membuang giliran sungguhan yg kebetulan diawali kata serupa
+// (mis. "Oh iya, tolong ingatkan..." TETAP diproses penuh krn transkrip
+// PENUHnya bukan cuma "oh").
+func isBackchannel(transcript string) bool {
+	t := strings.ToLower(strings.TrimSpace(transcript))
+	t = strings.Trim(t, ".,!?;:")
+	if t == "" {
+		return true // STT kosong sepenuhnya -- tidak ada yg diucapkan
+	}
+	return backchannelWords[t]
+}
 
 // RunTurn menjalankan SATU giliran penuh: audio ucapan user (sudah di-VAD-
 // potong, pasca-AEC) -> STT -> (LLMHook ATAU echo balik transkrip) -> TTS ->
@@ -55,6 +109,17 @@ func RunTurn(ctx context.Context, deps TurnDeps, history []llmhook.ChatMessage, 
 		return "", "", nil, fmt.Errorf("STT: %w", err)
 	}
 	onLog("[%s] STT selesai (%.2fs): %q", time.Now().Format(timeStampFmt), time.Since(sttStart).Seconds(), transcript)
+
+	if isBackchannel(transcript) {
+		// Kata pengisi/kosong -- lewati LLM+TTS sepenuhnya (hindari boros
+		// round-trip + balasan janggal thd "hmm"/"oh"/dst, lihat komentar
+		// isBackchannel). transcript TETAP dikembalikan (pemanggil boleh
+		// log-nya), reply/pcmReply kosong -- pemanggil (session.go's
+		// processTurn) WAJIB cek errors.Is(err, ErrBackchannel) & skip sisa
+		// giliran, BUKAN treat ini sbg kegagalan.
+		onLog("[%s] backchannel terdeteksi (%q) — giliran dilewati", time.Now().Format(timeStampFmt), transcript)
+		return transcript, "", nil, ErrBackchannel
+	}
 
 	if deps.LLM != nil {
 		llmStart := time.Now()

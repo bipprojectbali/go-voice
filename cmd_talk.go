@@ -331,9 +331,22 @@ const defaultLLMModel = "qwen3.7-plus"
 // selalu opsional, talk-mode tetap berguna tanpa LLM (verifikasi
 // AEC+VAD+STT+TTS).
 //
-// API key SENGAJA TIDAK dipersist ke settings.json (lihat komentar
-// Settings.LLMEndpoint di config.go) — hanya endpoint URL yg boleh
-// disimpan, API key HARUS selalu datang dari flag/env tiap kali.
+// TIDAK PERNAH menulis balik ke settings.json (BEDA dari resolver aset lain
+// spt resolveTalkDTLN/resolveTalkTTS yg memang WAJIB persist hash trust-
+// on-first-download) — bug nyata yg diperbaiki: versi lama auto-persist
+// endpoint di sini tiap kali beda dari settings.LLMEndpoint, TANPA
+// menyentuh API key (sengaja tidak dipersist, lihat komentar
+// Settings.LLMEndpoint di config.go). Efeknya: sekali user coba
+// --llm-endpoint proxy lain (mis. uji CLAUDE_PROXY), endpoint itu
+// "nyangkut" permanen di settings.json, TAPI run berikutnya tanpa flag
+// eksplisit tetap fallback API key ke QWEN_PROXY_API_KEY (env pertama di
+// urutan precedence apiKey) — kombinasi endpoint-A + apiKey-B mismatch,
+// HTTP 401, TANPA sinyal apa pun bahwa penyebabnya endpoint "nyangkut" dari
+// sesi sebelumnya. Field settings.LLMEndpoint SEKARANG cuma dibaca (bukan
+// ditulis) di sini — endpoint permanen HARUS via `go-voice set-url` kalau
+// nanti ditambahkan (BELUM ada subcommand-nya, lihat commands.go), BUKAN
+// efek samping menjalankan `talk`. Konsisten dgn field settings lain
+// (dtlnUrlBase dkk cuma berubah via set-url eksplisit).
 func resolveTalkLLM(opts talkOptions, settings *Settings) (hook llmhook.Hook, model string) {
 	endpoint := firstNonEmpty(
 		opts.llmEndpoint,
@@ -351,11 +364,6 @@ func resolveTalkLLM(opts talkOptions, settings *Settings) (hook llmhook.Hook, mo
 		envOr("CLAUDE_PROXY_API_KEY", ""),
 	)
 	model = firstNonEmpty(opts.llmModel, envOr("GOVOICE_LLM_MODEL", ""), defaultLLMModel)
-
-	if endpoint != settings.LLMEndpoint {
-		settings.LLMEndpoint = endpoint
-		saveSettings(*settings) //nolint: kemudahan pakai berikutnya; abaikan error tulis (endpoint bukan data kritis)
-	}
 
 	return llmhook.NewOpenAIHook(llmhook.OpenAIConfig{
 		BaseURL: endpoint,
